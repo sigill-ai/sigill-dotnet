@@ -467,7 +467,14 @@ public partial class AgentRunTests
     private sealed class StubSealer : HttpMessageHandler
     {
         public List<JsonObject> Requests { get; } = new();
+        public List<string?> Keys { get; } = new();
         public int FailOnCall { get; set; } = -1;
+        /// <summary>A refusal by default; 503 makes the failure transient, so the client repeats it (§6.2).</summary>
+        public HttpStatusCode FailStatus { get; set; } = HttpStatusCode.BadRequest;
+        public bool FailAlways { get; set; }
+        public int TimeoutAfterIssueOnCall { get; set; } = -1;
+        /// <summary>What the service issued per Idempotency-Key: a repeat gets the same seal back.</summary>
+        public Dictionary<string, string> Issued { get; } = new();
         public bool DropTimestamps { get; set; }
         public byte[] Cert { get; set; } = CertA;
         public bool OmitSignerHeader { get; set; }
@@ -479,9 +486,14 @@ public partial class AgentRunTests
         {
             request.RequestUri!.AbsolutePath.Should().Be("/seal/sign-hashes");
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject();
+            var key = request.Headers.TryGetValues("Idempotency-Key", out var k) ? k.Single() : null;
             Requests.Add(body);
-            if (Requests.Count - 1 == FailOnCall)
-                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("busy") };
+            Keys.Add(key);
+            var call = Requests.Count - 1;
+            if (key is not null && Issued.TryGetValue(key, out var again))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(again, Encoding.UTF8, "application/json") };
+            if (call == FailOnCall || (FailAlways && FailOnCall >= 0 && call >= FailOnCall))
+                return new HttpResponseMessage(FailStatus) { Content = new StringContent("busy") };
             var stamp = (body["timestamp"]?.GetValue<bool>() ?? true) && !DropTimestamps;
             var sig = StubSign(body["envelopeHashHex"]!.GetValue<string>(),
                 body["objects"]!.AsArray().Select(o => (o!["uri"]!.GetValue<string>(), o["hashHex"]!.GetValue<string>(),
@@ -492,6 +504,8 @@ public partial class AgentRunTests
                 ["signature"] = sig, ["operationId"] = Guid.NewGuid().ToString(), ["format"] = stamp ? "jades-b-t" : "jades-b-b",
                 ["timestampedBy"] = stamp ? "Stub TSA" : null, ["qualified"] = false, ["pqc"] = false,
             };
+            if (key is not null) Issued[key] = res.ToJsonString();
+            if (call == TimeoutAfterIssueOnCall) throw new TaskCanceledException("the answer was lost");
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(res.ToJsonString(), Encoding.UTF8, "application/json") };
         }
     }
@@ -840,6 +854,111 @@ public partial class AgentRunTests
         await run.Invoking(r => r.FinishAsync()).Should().ThrowAsync<InvalidOperationException>();
 
         (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_open");
+    }
+
+    private static SigillClient NoWait(StubSealer sealer, List<TimeSpan> waits)
+    {
+        var c = Client(sealer);
+        c.RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; };
+        return c;
+    }
+
+    [Fact]
+    public async Task ATransientSealingFailure_IsRepeatedWithTheSameKey_AndTheChainGoesOn()
+    {
+        var sealer = new StubSealer { FailOnCall = 2, FailStatus = HttpStatusCode.ServiceUnavailable };
+        var waits = new List<TimeSpan>();
+        using var client = NoWait(sealer, waits);
+        var run = await Start(client);
+        await run.RecordToolCallAsync("lookup_ticket", Encoding.UTF8.GetBytes("{}"));
+        await run.FinishAsync();
+
+        run.IsBroken.Should().BeFalse();
+        sealer.Requests[3].ToJsonString().Should().Be(sealer.Requests[2].ToJsonString());
+        sealer.Keys[3].Should().Be(sealer.Keys[2]);
+        sealer.Keys.Distinct().Count().Should().Be(sealer.Keys.Count - 1);
+        sealer.Keys.Should().OnlyContain(k => k != null && k.StartsWith("sigill-agent:"));
+        waits.Should().Equal(TimeSpan.FromSeconds(0.5));
+        (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_finalized");
+    }
+
+    [Fact]
+    public async Task ALostAnswer_GetsTheIssuedSealBack_NeverASecondSignature()
+    {
+        var sealer = new StubSealer { TimeoutAfterIssueOnCall = 2 };
+        using var client = NoWait(sealer, new List<TimeSpan>());
+        var run = await Start(client);
+        await run.RecordToolCallAsync("lookup_ticket", Encoding.UTF8.GetBytes("{}"));
+        await run.FinishAsync();
+
+        sealer.Keys[3].Should().Be(sealer.Keys[2]);
+        var issued = JsonNode.Parse(sealer.Issued[sealer.Keys[2]!])!["signature"]!.ToJsonString();
+        run.ToBundle().Artifacts.Single(a => a.Seq == 1).Signature.ToJsonString().Should().Be(issued);
+        (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_finalized");
+    }
+
+    [Fact]
+    public async Task Repeats_GiveUpAfterABoundedWait_AndThenTheChainBreaks()
+    {
+        var sealer = new StubSealer { FailOnCall = 2, FailStatus = HttpStatusCode.ServiceUnavailable, FailAlways = true };
+        var waits = new List<TimeSpan>();
+        using var client = NoWait(sealer, waits);
+        var run = await Start(client);
+        await run.Invoking(r => r.RecordToolCallAsync("lookup_ticket", Encoding.UTF8.GetBytes("{}")))
+            .Should().ThrowAsync<SigillException>().WithMessage("*503*");
+        run.IsBroken.Should().BeTrue();
+        sealer.Requests.Should().HaveCount(2 + 5);
+        waits.Aggregate(TimeSpan.Zero, (a, b) => a + b).Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(10));
+        (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_open");
+    }
+
+    private sealed class Answering(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(answer(r));
+        }
+    }
+
+    [Theory]
+    [InlineData("""["not","an","object"]""")]
+    [InlineData("""{"code":42}""")]
+    public async Task AnUnreadableConflict_IsNotRepeated(string body)
+    {
+        var handler = new Answering(_ => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent(body) });
+        var waits = new List<TimeSpan>();
+        using var client = new SigillClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.example") })
+            { RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; } };
+        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert,
+            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<SigillException>().WithMessage("*409*");
+        handler.Calls.Should().Be(1);
+        waits.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task AConnectionThatKeepsFailing_RaisesItsOwnError()
+    {
+        var handler = new Answering(_ => throw new HttpRequestException("no route"));
+        var waits = new List<TimeSpan>();
+        using var client = new SigillClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.example") })
+            { RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; } };
+        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert,
+            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<HttpRequestException>().WithMessage("no route");
+        handler.Calls.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task WithoutAKey_NothingIsRepeated()
+    {
+        var sealer = new StubSealer { FailOnCall = 0, FailStatus = HttpStatusCode.ServiceUnavailable };
+        var waits = new List<TimeSpan>();
+        using var client = NoWait(sealer, waits);
+        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert))
+            .Should().ThrowAsync<SigillException>();
+        sealer.Keys.Should().Equal(new string?[] { null });
+        waits.Should().BeEmpty();
     }
 
     [Fact]
