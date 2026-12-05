@@ -1104,11 +1104,17 @@ public sealed class AgentRun
             HashHex = hashes?[o.Uri] ?? EnvelopeHashing.HashHex(o.Bytes),
             ContentType = o.ContentType,
         }).ToList();
+        var envelopeHash = EnvelopeHashing.HashHex(EnvelopeHashing.Canonicalize(envelope));
         return await client.SignObjectHashesAsync(
-            EnvelopeHashing.HashHex(EnvelopeHashing.Canonicalize(envelope)),
+            envelopeHash,
             digests,
             certificateId,
-            new ObjectSignOptions { Timestamp = timestamp, Qualified = qualified && timestamp, EnvelopeContentType = profileContentType },
+            new ObjectSignOptions
+            {
+                Timestamp = timestamp, Qualified = qualified && timestamp, EnvelopeContentType = profileContentType,
+                // One key per artifact (§6.2): a repeated seal is the same seal, so the chain never forks.
+                IdempotencyKey = $"sigill-agent:{envelopeHash}",
+            },
             ct).ConfigureAwait(false);
     }
 

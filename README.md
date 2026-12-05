@@ -516,8 +516,11 @@ What to know:
   signed over its own envelope, timestamped, intact, and bound to this run's
   `run_end`, Control Artifact and pre-sealed control set.
 - **Persist as you go.** `OnArtifactSealed` runs after each artifact is sealed,
-  in order. A sealing failure stops the chain; the partial bundle
-  (`run.ToBundle()`) verifies as open or invalid, never as finalized.
+  in order. A transient sealing failure (a timeout, 408, 429, 5xx) is repeated
+  with the same idempotency key for up to about 10 seconds and gets the seal that
+  was issued, never a second one (spec common §6.2). A failure that persists
+  stops the chain; the partial bundle (`run.ToBundle()`) verifies as open or
+  invalid, never as finalized.
 - **Bring your own verifier.** `AgentRunVerifier.VerifyAsync(bundle, verifier)`
   accepts any `BlindObjectsVerifier`; `AgentRunVerifier.Remote(client)` is the
   blind endpoint used above.

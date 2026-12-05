@@ -792,7 +792,7 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         if (options.Reminders is not null) requestBody["reminders"] = options.Reminders;
         if (options.ReminderDays is not null) requestBody["reminderDays"] = options.ReminderDays;
 
-        using var resp = await _http.PostAsJsonAsync("/seal/sign-hashes", requestBody, cancellationToken).ConfigureAwait(false);
+        using var resp = await PostIdempotentAsync("/seal/sign-hashes", requestBody, options.IdempotencyKey, cancellationToken).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
             var detail = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -811,6 +811,60 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
             Qualified     = body["qualified"]?.GetValue<bool>() ?? false,
             Pqc           = body["pqc"]?.GetValue<bool>() ?? false,
         };
+    }
+
+    // Repeats of an idempotent seal (agent profiles common §6.2): short, bounded, never a second signature.
+    private static readonly TimeSpan[] SealRetryDelays =
+        [TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)];
+    private static readonly TimeSpan SealRetryBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>The wait between repeats; tests replace it.</summary>
+    internal Func<TimeSpan, CancellationToken, Task> RetryDelay { get; set; } = Task.Delay;
+
+    /// <summary>POST once, or with an idempotency key, repeat transient failures with the same key and body.</summary>
+    private async Task<HttpResponseMessage> PostIdempotentAsync(string path, JsonObject body, string? key, CancellationToken ct)
+    {
+        if (key is null) return await _http.PostAsJsonAsync(path, body, ct).ConfigureAwait(false);
+        var waited = TimeSpan.Zero;
+        for (var attempt = 0; ; attempt++)
+        {
+            HttpResponseMessage? resp = null;
+            TimeSpan? delay = null;
+            Exception? error = null;
+            try
+            {
+                using var msg = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+                msg.Headers.Add("Idempotency-Key", key);
+                resp = await _http.SendAsync(msg, ct).ConfigureAwait(false);
+                if (!await RetryableAsync(resp).ConfigureAwait(false)) return resp;
+                delay = resp.Headers.RetryAfter?.Delta is { } d ? (d > TimeSpan.FromSeconds(5) ? TimeSpan.FromSeconds(5) : d) : null;
+            }
+            catch (HttpRequestException e) { error = e; }
+            catch (TaskCanceledException e) when (!ct.IsCancellationRequested) { error = e; }   // the HttpClient timeout
+            if (attempt == SealRetryDelays.Length || waited >= SealRetryBudget)
+            {
+                if (resp is not null) return resp;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error!);
+            }
+            resp?.Dispose();
+            var wait = delay ?? SealRetryDelays[attempt];
+            if (wait > SealRetryBudget - waited) wait = SealRetryBudget - waited;
+            await RetryDelay(wait, ct).ConfigureAwait(false);
+            waited += wait;
+        }
+    }
+
+    private static async Task<bool> RetryableAsync(HttpResponseMessage resp)
+    {
+        var status = (int)resp.StatusCode;
+        if (status is 408 or 429 or 500 or 502 or 503 or 504) return true;
+        if (status != 409) return false;
+        try
+        {
+            var problem = JsonNode.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+            return problem?["code"]?.GetValue<string>() == "idempotency_in_progress";
+        }
+        catch (System.Text.Json.JsonException) { return false; }
     }
 
     // ================================================== agent runs (Agent Evidence Profiles v1)
