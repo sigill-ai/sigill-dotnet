@@ -62,9 +62,9 @@ public sealed record ObjectSignOptions
 
     /// <summary>
     /// Idempotency key (agent profiles common §6.2): with one, a transient failure (no answer, a timeout, 408, 429,
-    /// 5xx, or the same request still sealing) is repeated with the same key for up to about 10 seconds, and the
-    /// service answers a repeat with the seal it already issued — never a second signature. One key per record;
-    /// 1–128 characters of A–Z a–z 0–9 . _ : -.
+    /// 5xx, or the same request still sealing) is repeated with the same key — up to 5 attempts, about 10 seconds of
+    /// waiting in all — and the service answers a repeat with the seal it recorded, never a second signature. One key
+    /// per record, sent from the first request on; 1–128 characters of A–Z a–z 0–9 . _ : -.
     /// </summary>
     public string? IdempotencyKey { get; init; }
 

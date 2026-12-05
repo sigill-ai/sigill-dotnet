@@ -912,6 +912,43 @@ public partial class AgentRunTests
         (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_open");
     }
 
+    private sealed class Answering(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(answer(r));
+        }
+    }
+
+    [Theory]
+    [InlineData("""["not","an","object"]""")]
+    [InlineData("""{"code":42}""")]
+    public async Task AnUnreadableConflict_IsNotRepeated(string body)
+    {
+        var handler = new Answering(_ => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent(body) });
+        var waits = new List<TimeSpan>();
+        using var client = new SigillClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.example") })
+            { RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; } };
+        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert,
+            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<SigillException>().WithMessage("*409*");
+        handler.Calls.Should().Be(1);
+        waits.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task AConnectionThatKeepsFailing_RaisesItsOwnError()
+    {
+        var handler = new Answering(_ => throw new HttpRequestException("no route"));
+        var waits = new List<TimeSpan>();
+        using var client = new SigillClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.example") })
+            { RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; } };
+        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert,
+            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<HttpRequestException>().WithMessage("no route");
+        handler.Calls.Should().Be(5);
+    }
+
     [Fact]
     public async Task WithoutAKey_NothingIsRepeated()
     {

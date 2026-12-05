@@ -861,8 +861,8 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         if (status != 409) return false;
         try
         {
-            var problem = JsonNode.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
-            return problem?["code"]?.GetValue<string>() == "idempotency_in_progress";
+            return JsonNode.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false)) is JsonObject problem
+                && problem["code"] is JsonValue code && code.TryGetValue<string>(out var c) && c == "idempotency_in_progress";
         }
         catch (System.Text.Json.JsonException) { return false; }
     }
