@@ -36,10 +36,13 @@ jobs:
             exit 1
           fi
           mkdir -p nuget.org
-          for id in Sigill.Sdk Sigill.Sdk.Policy; do
-            # Sigill.Sdk.Policy is published from 0.14.0 on; an older release has only Sigill.Sdk.
-            if [ "$id" = Sigill.Sdk.Policy ] && [ "$(printf '%s\n' 0.14.0 "$v" | sort -V | head -n1)" != 0.14.0 ]; then
-              echo "$id: not published for $v (first release 0.14.0)"; continue
+          for id in Sigill.Sdk Sigill.Sdk.Policy Sigill.Sdk.McpGateway; do
+            # Sigill.Sdk.Policy is published from 0.14.0 on, the gateway tool from 0.17.0; an older release lacks them.
+            first=""
+            [ "$id" = Sigill.Sdk.Policy ] && first=0.14.0
+            [ "$id" = Sigill.Sdk.McpGateway ] && first=0.17.0
+            if [ -n "$first" ] && [ "$(printf '%s\n' "$first" "$v" | sort -V | head -n1)" != "$first" ]; then
+              echo "$id: not published for $v (first release $first)"; continue
             fi
             lid=$(echo "$id" | tr '[:upper:]' '[:lower:]')
             url="https://api.nuget.org/v3-flatcontainer/$lid/$v/$lid.$v.nupkg"
