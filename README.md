@@ -836,6 +836,75 @@ says `unavailable`, which core the guard ran when the run holds no record, that 
 runtime used, anything a rule matches only at run level, or anything after the evaluated prefix. `agent.id` is the
 producer's own name for its agent.
 
+## MCP gateway: guard an agent you did not build
+
+Most agents reach their tools through the [Model Context Protocol](https://modelcontextprotocol.io) and are not built
+with this SDK. `sigill-mcp-gateway` ([spec](spec/agent-mcp-gateway-v1.md)) puts the same guard between such an agent and
+its MCP servers, with no change to the agent, the servers or the Sigill platform: the agent launches the gateway as its
+only MCP server, the gateway launches the real servers as child processes, and every tool call is sealed, decided by the
+SDK's guard under your Control Set v2 and, only when allowed, forwarded. A denied call never reaches the server; the
+agent gets a tool error it can read and carry on without. Only digests and envelope metadata leave the machine.
+
+The gateway is the .NET tool in `src/Sigill.Sdk.McpGateway` (package `Sigill.Sdk.McpGateway`, command
+`sigill-mcp-gateway`). Until it is published, install it from a local build:
+
+```sh
+dotnet pack src/Sigill.Sdk.McpGateway --configuration Release --output ./nupkg
+dotnet tool install --global --add-source ./nupkg Sigill.Sdk.McpGateway
+```
+
+**Configure** one JSON file (strict JSON; relative paths are relative to the file):
+
+```json
+{
+  "configVersion": "1",
+  "certificateId": "<seal certificate id>",
+  "agent": { "id": "urn:example:agent:support", "version": "1.4.0" },
+  "controlSet": "control-set.json",
+  "configuration": { "instruction-set": "prompts/system.txt" },
+  "servers": [
+    { "name": "fs", "command": "<filesystem MCP server>", "args": ["/srv/data"] },
+    { "name": "crm", "command": "crm-mcp", "args": [], "env": { "CRM_REGION": "eu" } }
+  ]
+}
+```
+
+Optional members: `baseUrl` (https; http only to a loopback host), `activity` (default `mcp-session`),
+`timestampPolicy` (all four members), `qualified`, `deliver` (default `true`), `disclosePolicy`, and
+`callTimeoutSeconds` (default 300). The API key comes from the environment variable `SIGILL_API_KEY` only, and is
+removed from every server's environment. A bare `command` is looked up in `PATH` only, never in the working
+directory; on Windows, batch files such as `npx.cmd` are not found by name: use `"command": "cmd"` with
+`"args": ["/c", "npx", …]`, or the file's full path.
+
+**Pin** the tools. Each tool is named `mcp__<server>__<tool>` everywhere Sigill sees it. `pin` starts each server,
+lists its tools and prints the `Tool` entities to paste into `cedar.entities` of your control set; each pins the
+tool's whole `tools/list` entry by digest (`definitionSha256`), description included, so a server that rewrites a
+tool is refused as `tool_changed` until you pin it again. Add `consequential`, tool groups and rules yourself:
+
+```sh
+sigill-mcp-gateway pin --config gateway.json > tools.json
+```
+
+**Run** it as the agent's MCP server (in the client's MCP configuration):
+
+```json
+{ "mcpServers": { "sigill": { "command": "sigill-mcp-gateway", "args": ["run", "--config", "/path/to/gateway.json"],
+  "env": { "SIGILL_API_KEY": "<your API key>" } } } }
+```
+
+A refused call is answered as a tool error whose `_meta["ai.sigill/refusal"]` carries the `reason` (`rule`,
+`rule_error`, `unknown_tool`, `tool_changed`, `unavailable`, `configuration_locked` or `halted`), the rule ids and
+whether the run is halted. The run starts at the first tool call and ends `completed` when the client closes the
+gateway's stdin, `aborted` on a signal (Ctrl+C, SIGTERM, SIGHUP). If Sigill cannot seal, the call is refused and not
+forwarded (fail closed). With `enforcement.mode: "observe"` the gateway records every call and refuses none.
+
+What v1 covers: MCP 2025-06-18 over stdio on both sides, tools only (`tools/list`, `tools/call`; resources, prompts,
+sampling, elicitation, roots and tasks are neither offered nor relayed), strict parsing of every message, ids of the
+gateway's own toward each server, and arguments and results passed on in exactly the bytes that were sealed. Not in v1:
+HTTP transports, OAuth sign-in, asking a person for approval (a rule that needs a bound approval refuses), and
+recording model calls. The guard protects only the path through the gateway: keep the agent from reaching the servers,
+the configuration, the control set and the API key any other way.
+
 ## Error handling
 
 Producer-time errors throw; verification errors are collected. This split is

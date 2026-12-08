@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
+    <!-- A .NET tool runs on the newest runtime installed when its own is missing. -->
+    <RollForward>Major</RollForward>
+    <RootNamespace>Sigill.Sdk.McpGateway</RootNamespace>
+    <AssemblyName>Sigill.Sdk.McpGateway</AssemblyName>
+    <PackageId>Sigill.Sdk.McpGateway</PackageId>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sigill-mcp-gateway</ToolCommandName>
+    <Title>Sigill MCP gateway</Title>
+    <Description>sigill-mcp-gateway: a stdio MCP gateway that puts the Sigill SDK's policy guard (Agent Policy Control Set v2) between an agent and its MCP servers. Every tool call is sealed, decided and, when allowed, forwarded; a denied call never reaches the server. Only digests and envelope metadata leave the machine.</Description>
+    <PackageTags>ai;agents;mcp;model-context-protocol;policy;cedar;guard;evidence;audit;sigill</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Sigill.Sdk/Sigill.Sdk.csproj" />
+    <ProjectReference Include="../Sigill.Sdk.Policy/Sigill.Sdk.Policy.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sigill.Sdk.Tests" />
+  </ItemGroup>
+
+</Project>
