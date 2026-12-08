@@ -846,11 +846,10 @@ SDK's guard under your Control Set v2 and, only when allowed, forwarded. A denie
 agent gets a tool error it can read and carry on without. Only digests and envelope metadata leave the machine.
 
 The gateway is the .NET tool in `src/Sigill.Sdk.McpGateway` (package `Sigill.Sdk.McpGateway`, command
-`sigill-mcp-gateway`). Until it is published, install it from a local build:
+`sigill-mcp-gateway`), published to NuGet from 0.17.0:
 
 ```sh
-dotnet pack src/Sigill.Sdk.McpGateway --configuration Release --output ./nupkg
-dotnet tool install --global --add-source ./nupkg Sigill.Sdk.McpGateway
+dotnet tool install --global Sigill.Sdk.McpGateway
 ```
 
 **Configure** one JSON file (strict JSON; relative paths are relative to the file):

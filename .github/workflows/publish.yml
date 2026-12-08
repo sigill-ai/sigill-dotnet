@@ -58,6 +58,7 @@ jobs:
         run: |
           dotnet pack src/Sigill.Sdk/Sigill.Sdk.csproj --configuration Release -p:Version="${GITHUB_REF_NAME#v}" --output ./artifacts
           dotnet pack src/Sigill.Sdk.Policy/Sigill.Sdk.Policy.csproj --configuration Release -p:Version="${GITHUB_REF_NAME#v}" --output ./artifacts
+          dotnet pack src/Sigill.Sdk.McpGateway/Sigill.Sdk.McpGateway.csproj --configuration Release -p:Version="${GITHUB_REF_NAME#v}" --output ./artifacts
       - name: Seal with Sigill
         uses: sigill-ai/evidence-action@29c7582a2072557734f1d566abeaf292462ce46b # v1.1.0
         with:
@@ -75,12 +76,12 @@ jobs:
         with:
           user: sigill-ai   # the nuget.org account that created the trusted publishing policy (it also owns the packages)
       - name: Push
-        # Sigill.Sdk first: Sigill.Sdk.Policy depends on it at the same version.
+        # Sigill.Sdk first: Sigill.Sdk.Policy depends on it, and the gateway tool on both, at the same version.
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           v="${GITHUB_REF_NAME#v}"
-          for id in Sigill.Sdk Sigill.Sdk.Policy; do
+          for id in Sigill.Sdk Sigill.Sdk.Policy Sigill.Sdk.McpGateway; do
             dotnet nuget push "./artifacts/$id.$v.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
             dotnet nuget push "./artifacts/$id.$v.snupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
           done
