@@ -485,7 +485,9 @@ public class McpGatewayTests
         Plant(a, exe);
         var inB = Plant(b, exe);
         var sep = Path.PathSeparator;
-        CommandPath.Resolve("srv", $"relative{sep}{b}{sep}{a}", ".COM;.EXE;.BAT;.CMD").Should().Be(inB);
+        // Windows file names ignore case: the PATHEXT spelling (srv.EXE) names the same file.
+        string.Equals(CommandPath.Resolve("srv", $"relative{sep}{b}{sep}{a}", ".COM;.EXE;.BAT;.CMD"), inB,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal).Should().BeTrue();
         CommandPath.Resolve("srv", "relative", ".EXE").Should().BeNull("a relative PATH entry is never searched");
         CommandPath.Resolve("srv", null, null).Should().BeNull();
         var c = Dir("c");
