@@ -94,7 +94,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            log.Write($"stopped ({ex.GetType().Name}: {ex.Message})");
+            log.Write($"stopped ({ex.GetType().Name})");
             return 1;
         }
     }

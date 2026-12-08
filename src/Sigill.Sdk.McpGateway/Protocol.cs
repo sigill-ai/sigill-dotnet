@@ -204,7 +204,7 @@ internal abstract record ClientMessage
         if (parsed.Kind == LineKind.NotJson) return new Answer(Messages.Error(null, -32700, "Parse error"));
         var invalid = (JsonNode? id) => new Answer(Messages.Error(id, -32600, "Invalid Request"));
         if (parsed.Kind == LineKind.NotStrict)
-            return invalid(Json.SingleValidId(parsed.Root) is { } i && !outstanding(i.Key) ? i.Value : null);
+            return invalid(parsed.LooseId is { } i && !outstanding(i.Key) ? i.Value : null);
         var m = parsed.Root;
         if (m.ValueKind != JsonValueKind.Object) return invalid(null);
         RpcId? rpcId = null;

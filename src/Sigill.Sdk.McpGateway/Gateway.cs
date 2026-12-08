@@ -33,11 +33,12 @@ internal sealed class Gateway
     private volatile bool _closing;
     private volatile bool _ending;
     private int _failedStarts;
+    private volatile bool _starting;
     private Action<AgentRun>? _onRun;
 
     // Client requests from arrival until answered or cancelled (§3.3, §6.5).
     private readonly Dictionary<string, CallState> _outstanding = new(StringComparer.Ordinal);
-    private readonly List<Task> _tasks = new();
+    private readonly HashSet<Task> _tasks = new();
 
     private sealed class CallState(RpcId id, bool isToolCall)
     {
@@ -122,7 +123,8 @@ internal sealed class Gateway
             await foreach (var line in LineReader.ReadAsync(stdin, CancellationToken.None).ConfigureAwait(false))
             {
                 if (_closing) return; // a signal ends the session: nothing more is read
-                Dispatch(line);
+                if (line is null) _out.Write(Messages.Error(null, -32700, "Parse error")); // longer than 16 MiB: not parsed (§3.2)
+                else Dispatch(line);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } // stdin is gone: the client closed it
@@ -175,6 +177,8 @@ internal sealed class Gateway
             }
         });
         lock (_tasks) _tasks.Add(task);
+        // Pruned once done: a finished request keeps nothing (its params, its arguments) alive.
+        _ = task.ContinueWith(t => { lock (_tasks) _tasks.Remove(t); }, TaskScheduler.Default);
     }
 
     private void Answer(CallState state, JsonObject message)
@@ -296,6 +300,7 @@ internal sealed class Gateway
             && meta.TryGetProperty("progressToken", out var token) ? Json.ValidId(token) : null;
 
         var epoch = Volatile.Read(ref _failedStarts);
+        if (_starting) _log.Write($"call {toolId}: waits for the run's start");
         ToolCall? call;
         PendingRequest? pending = null;
         JsonObject? refusal;
@@ -364,7 +369,7 @@ internal sealed class Gateway
                 catch (Exception ex)
                 {
                     _broken = true;
-                    _log.Write($"call {toolId} (use {call!.UseId}): the result could not be sealed ({ex.GetType().Name}: {ex.Message})");
+                    _log.Write($"call {toolId} (use {call!.UseId}): the result could not be sealed ({ex.GetType().Name})");
                     reply = StateRefusal(state, toolId);
                 }
             }
@@ -405,7 +410,7 @@ internal sealed class Gateway
         {
             // §8.4: a sealing failure, or the SDK's refusal of an event, stops the chain.
             _broken = true;
-            _log.Write($"call {toolId}: could not be sealed ({ex.GetType().Name}: {ex.Message}); the run can no longer be recorded");
+            _log.Write($"call {toolId}: could not be sealed ({ex.GetType().Name}); the run can no longer be recorded");
             return (Messages.Refusal(state.Id.Value, "unavailable", null, Halted), null);
         }
     }
@@ -432,6 +437,7 @@ internal sealed class Gateway
     private async Task<JsonObject?> StartAsync(CallState state)
     {
         var sealedBefore = _seals.Count;
+        _starting = true;
         try
         {
             var c = _config;
@@ -467,9 +473,10 @@ internal sealed class Gateway
             // Nothing sealed yet: the next call starts again. Anything sealed: the run can no longer be recorded (§8.4).
             if (_seals.Count > sealedBefore) _broken = true;
             else Interlocked.Increment(ref _failedStarts);
-            _log.Write($"the run could not be started ({ex.GetType().Name}: {ex.Message})");
+            _log.Write($"the run could not be started ({ex.GetType().Name})");
             return Messages.Refusal(state.Id.Value, "unavailable", null, runHalted: false);
         }
+        finally { _starting = false; }
     }
 
     /// <summary>The rules of the run's (last) enforcement record.</summary>
@@ -496,7 +503,9 @@ internal sealed class Gateway
     {
         var tools = new HashSet<string>(StringComparer.Ordinal);
         using var doc = JsonDocument.Parse(controlSet);
-        foreach (var e in doc.RootElement.GetProperty("cedar").GetProperty("entities").EnumerateArray())
+        // cedar.entities is optional: without it no tool is consequential.
+        if (!doc.RootElement.TryGetProperty("cedar", out var cedar) || !cedar.TryGetProperty("entities", out var entities)) return tools;
+        foreach (var e in entities.EnumerateArray())
             if (e.GetProperty("uid").GetProperty("type").GetString() == "Tool"
                 && e.TryGetProperty("attrs", out var attrs) && attrs.TryGetProperty("consequential", out var c) && c.ValueKind == JsonValueKind.True)
                 tools.Add(e.GetProperty("uid").GetProperty("id").GetString()!);
@@ -527,7 +536,7 @@ internal sealed class Gateway
                 _log.Write(halted ? "run ended (halted)" : $"run ended ({disposition})");
             }
         }
-        catch (Exception ex) { _log.Write($"run_end could not be sealed ({ex.GetType().Name}: {ex.Message})"); }
+        catch (Exception ex) { _log.Write($"run_end could not be sealed ({ex.GetType().Name})"); }
         finally { _runLock.Release(); }
         await Task.WhenAll(_servers.Select(s => s.StopAsync())).ConfigureAwait(false);
         _client.Dispose();

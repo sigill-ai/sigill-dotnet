@@ -4,7 +4,8 @@
 // fake-mcp-server <tools/list result file> [--page-size N] [--protocol VERSION]
 // Answers initialize, tools/list (from the file, paged when asked) and tools/call by the tool's name:
 // "sleep" never answers, "exit" exits, "progress" reports progress first, "rpc_error" answers a JSON-RPC error,
-// "env" names the API-key variables it can see; any other tool answers with the arguments exactly as it received them.
+// "env" names the API-key variables it can see, "stall" stops reading stdin until the file named by its "release" argument
+// exists; any other tool answers with the arguments exactly as it received them.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -55,6 +56,10 @@ while (stdin.ReadLine() is { } line)
             {
                 case "sleep":
                     break;
+                case "stall":
+                    var release = p.GetProperty("arguments").GetProperty("release").GetString()!;
+                    while (!File.Exists(release)) Thread.Sleep(20);
+                    goto default;
                 case "exit":
                     Environment.Exit(3);
                     break;

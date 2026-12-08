@@ -12,8 +12,11 @@ namespace Sigill.Sdk.McpGateway;
 /// <summary>How a line parsed (spec/agent-mcp-gateway-v1.md §3.2).</summary>
 internal enum LineKind { Strict, NotStrict, NotJson }
 
-/// <summary>A parsed line: <see cref="Root"/> is set for <see cref="LineKind.Strict"/> and <see cref="LineKind.NotStrict"/>.</summary>
-internal readonly record struct ParsedLine(LineKind Kind, JsonElement Root);
+/// <summary>
+/// A parsed line: <see cref="Root"/> for <see cref="LineKind.Strict"/>; for <see cref="LineKind.NotStrict"/>, <see cref="LooseId"/> is its
+/// top-level object's one <c>id</c> member when that is a valid id (§3.2).
+/// </summary>
+internal readonly record struct ParsedLine(LineKind Kind, JsonElement Root, RpcId? LooseId = null);
 
 /// <summary>A valid JSON-RPC id (§3.3): <see cref="Key"/> compares ids as JSON values; <see cref="Value"/> is the id as written back.</summary>
 internal sealed record RpcId(string Key, JsonNode Value);
@@ -36,15 +39,62 @@ internal static class Json
         try { StrictUtf8.GetString(line); }
         catch (ArgumentException) { return new ParsedLine(LineKind.NotJson, default); }
         var depth = NestingDepth(line);
+        if (depth > MaxDepth)
+        {
+            // Never a document for a deep line: building one is quadratic in its depth. The reader checks the syntax in one pass.
+            var (json, id) = ScanTopLevel(line, depth + 1);
+            return new ParsedLine(json ? LineKind.NotStrict : LineKind.NotJson, default, id);
+        }
         JsonElement root;
         try
         {
-            // The reader is not recursive; a deep line is JSON (just not strict) when it parses with room for its depth.
-            using var doc = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = Math.Max(MaxDepth, depth + 1) });
+            using var doc = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = MaxDepth });
             root = doc.RootElement.Clone();
         }
         catch (JsonException) { return new ParsedLine(LineKind.NotJson, default); }
-        return new ParsedLine(depth <= MaxDepth && IsStrict(root) ? LineKind.Strict : LineKind.NotStrict, root);
+        return IsStrict(root) ? new ParsedLine(LineKind.Strict, root) : new ParsedLine(LineKind.NotStrict, default, ScanTopLevel(line, MaxDepth).Id);
+    }
+
+    /// <summary>
+    /// One pass of the reader over a line: whether it is JSON at all, and the id of a line that is not strict — its top-level
+    /// object's one <c>id</c> member when that is a valid id (§3.2), else null.
+    /// </summary>
+    private static (bool Json, RpcId? Id) ScanTopLevel(byte[] line, int maxDepth)
+    {
+        var reader = new Utf8JsonReader(line, new JsonReaderOptions { MaxDepth = maxDepth });
+        RpcId? id = null;
+        var ids = 0;
+        var objectRoot = false;
+        var any = false;
+        try
+        {
+            while (reader.Read())
+            {
+                any = true;
+                if (reader.TokenType == JsonTokenType.StartObject && reader.CurrentDepth == 0) objectRoot = true;
+                if (!objectRoot || reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1) continue;
+                string? name;
+                try { name = reader.GetString(); }
+                catch (InvalidOperationException) { name = null; } // a lone surrogate: not "id"
+                if (name != "id") continue;
+                ids++;
+                reader.Read();
+                id = reader.TokenType switch
+                {
+                    JsonTokenType.String => TryReaderString(ref reader) is { } str ? new RpcId("s" + str, JsonValue.Create(str)) : null,
+                    JsonTokenType.Number => NumberId(Encoding.UTF8.GetString(reader.ValueSpan)),
+                    _ => null,
+                };
+            }
+            return (any, ids == 1 ? id : null);
+        }
+        catch (JsonException) { return (false, null); }
+    }
+
+    private static string? TryReaderString(ref Utf8JsonReader reader)
+    {
+        try { return reader.GetString(); }
+        catch (InvalidOperationException) { return null; }
     }
 
     /// <summary>The deepest nesting of objects and arrays, the outermost being level 1 (strings skipped, escapes honoured).</summary>
@@ -137,28 +187,14 @@ internal static class Json
             case JsonValueKind.String:
                 return TryString(e) is { } s ? new RpcId("s" + s, JsonValue.Create(s)) : null;
             case JsonValueKind.Number:
-                var raw = e.GetRawText();
-                if (!NumberIsStrict(raw) || ExactInteger(raw) is not { } v) return null;
-                return new RpcId("n" + v.ToString(CultureInfo.InvariantCulture), JsonValue.Create((long)v));
+                return NumberId(e.GetRawText());
             default:
                 return null;
         }
     }
 
-    /// <summary>The id of a line that is not strict (§3.2): its object's one <c>id</c> member when that is a valid id.</summary>
-    public static RpcId? SingleValidId(JsonElement root)
-    {
-        if (root.ValueKind != JsonValueKind.Object) return null;
-        RpcId? id = null;
-        var count = 0;
-        foreach (var p in root.EnumerateObject())
-        {
-            if (TryName(p) != "id") continue;
-            count++;
-            id = ValidId(p.Value);
-        }
-        return count == 1 ? id : null;
-    }
+    private static RpcId? NumberId(string raw) =>
+        NumberIsStrict(raw) && ExactInteger(raw) is { } v ? new RpcId("n" + v.ToString(CultureInfo.InvariantCulture), JsonValue.Create((long)v)) : null;
 
     public static bool Has(JsonElement obj, string name, out JsonElement value)
     {

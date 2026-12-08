@@ -34,8 +34,8 @@ internal sealed class ServerProcess : IServerView
 {
     private readonly ServerConfig _config;
     private readonly Log _log;
-    private readonly Channel<(byte[] Line, Func<bool>? Allowed, Action? Dropped)> _out =
-        Channel.CreateUnbounded<(byte[], Func<bool>?, Action?)>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<(byte[] Line, PendingRequest? Request, Func<bool>? Allowed)> _out =
+        Channel.CreateUnbounded<(byte[], PendingRequest?, Func<bool>?)>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Dictionary<string, PendingRequest> _pending = new(StringComparer.Ordinal);
     private Process? _process;
     private Task _writer = Task.CompletedTask;
@@ -69,7 +69,17 @@ internal sealed class ServerProcess : IServerView
     /// <summary>Starts the process and initializes it (§3.7); false when it fails to initialize (it is then stopped).</summary>
     public async Task<bool> StartAsync(string version)
     {
-        var psi = new ProcessStartInfo(_config.Command)
+        // §9: a bare name is looked up in PATH only — never in the working directory or the gateway's own directory, where
+        // ProcessStartInfo would look first. The process is started by its absolute path.
+        var command = Path.IsPathRooted(_config.Command) ? _config.Command
+            : CommandPath.Resolve(_config.Command, Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATHEXT"));
+        if (command is null)
+        {
+            _log.Write($"server {Name}: failed to start (command not found in PATH)");
+            _exited = true;
+            return false;
+        }
+        var psi = new ProcessStartInfo(command)
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
@@ -85,7 +95,7 @@ internal sealed class ServerProcess : IServerView
         try { _process = Process.Start(psi) ?? throw new InvalidOperationException("no process"); }
         catch (Exception ex)
         {
-            _log.Write($"server {Name}: failed to start ({ex.GetType().Name}: {ex.Message})");
+            _log.Write($"server {Name}: failed to start ({ex.GetType().Name})");
             _exited = true;
             return false;
         }
@@ -131,10 +141,7 @@ internal sealed class ServerProcess : IServerView
             _pending[p.Key] = p;
         }
         p.Timer = new Timer(_ => Fail(p, "Server timeout", cancel: true), null, timeout, Timeout.InfiniteTimeSpan);
-        _out.Writer.TryWrite((Json.Line(Messages.Request(p.Id, method, @params)), allowed, () =>
-        {
-            if (Remove(p)) p.Done.TrySetException(new NotWritten());
-        }));
+        _out.Writer.TryWrite((Json.Line(Messages.Request(p.Id, method, @params)), p, allowed));
         return p;
     }
 
@@ -170,16 +177,17 @@ internal sealed class ServerProcess : IServerView
         _initialized = false;
         _out.Writer.TryComplete();
         if (_process is null) return;
-        try { await _writer.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch (Exception) { }
-        try { _process.StandardInput.Close(); } catch (Exception) { }
+        // At most 5 seconds in all: a short wait for what is queued, stdin closed, then the rest of the 5 s for the exit.
         using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { await _writer.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch (Exception) { }
+        try { _process.StandardInput.Close(); } catch (Exception) { }
         try { await _process.WaitForExitAsync(wait.Token).ConfigureAwait(false); }
         catch (OperationCanceledException)
         {
             _log.Write($"server {Name}: still running 5 s after its stdin was closed; terminating it");
             try { _process.Kill(entireProcessTree: true); } catch (Exception) { }
         }
-        try { await _reader.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch (Exception) { }
+        try { await _reader.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch (Exception) { }
     }
 
     private bool Remove(PendingRequest p)
@@ -200,12 +208,18 @@ internal sealed class ServerProcess : IServerView
     private async Task WriteLoopAsync()
     {
         var stdin = _process!.StandardInput.BaseStream;
-        await foreach (var (line, allowed, dropped) in _out.Reader.ReadAllAsync().ConfigureAwait(false))
+        await foreach (var (line, request, allowed) in _out.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            if (allowed is not null && !allowed())
+            if (request is not null)
             {
-                dropped?.Invoke();
-                continue;
+                bool live;
+                lock (_pending) live = _pending.ContainsKey(request.Key);
+                if (!live) continue; // cancelled or timed out while queued: never written
+                if (allowed is not null && !allowed())
+                {
+                    if (Remove(request)) request.Done.TrySetException(new NotWritten());
+                    continue;
+                }
             }
             try
             {
@@ -221,7 +235,10 @@ internal sealed class ServerProcess : IServerView
         try
         {
             await foreach (var line in LineReader.ReadAsync(_process!.StandardOutput.BaseStream, CancellationToken.None).ConfigureAwait(false))
-                Handle(line);
+            {
+                if (line is null) _log.Write($"server {Name}: discarded a line longer than 16 MiB"); // fails no request (§3.2)
+                else Handle(line);
+            }
         }
         catch (Exception) { }
         // §8.2: a server that exits fails its outstanding requests; later calls to it are answered under §3.4.
@@ -251,7 +268,7 @@ internal sealed class ServerProcess : IServerView
         {
             _log.Write($"server {Name}: dropped a line that is not {(parsed.Kind == LineKind.NotJson ? "JSON" : "strict JSON")}");
             PendingRequest? named = null;
-            if (parsed.Kind == LineKind.NotStrict && Json.SingleValidId(parsed.Root) is { } badId)
+            if (parsed.Kind == LineKind.NotStrict && parsed.LooseId is { } badId)
                 lock (_pending) _pending.TryGetValue(badId.Key, out named);
             if (named is not null) Fail(named, "Invalid server response", cancel: false);
             return;
@@ -302,34 +319,81 @@ internal sealed class ServerProcess : IServerView
     }
 }
 
-/// <summary>Reads a stream as lines of bytes, split on <c>\n</c>, a <c>\r</c> before it removed (§3.1).</summary>
+/// <summary>
+/// The lookup of a bare command name in PATH (§9): each absolute PATH directory in order, the first executable file; on
+/// Windows with the PATHEXT extensions when the name has none. Batch files (.bat, .cmd) are never found this way: Windows runs
+/// them through cmd.exe, whose quoting of arguments differs; name such a file by its path to run it.
+/// </summary>
+internal static class CommandPath
+{
+    public static string? Resolve(string name, string? path, string? pathExt)
+    {
+        string[] extensions = !OperatingSystem.IsWindows() || Path.HasExtension(name) ? new[] { "" }
+            : (string.IsNullOrEmpty(pathExt) ? ".COM;.EXE" : pathExt).Split(';', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var dir in (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!Path.IsPathFullyQualified(dir)) continue; // a relative entry (".", "") would be the working directory
+            foreach (var ext in extensions)
+            {
+                var candidate = Path.Combine(dir, name + ext);
+                if (!File.Exists(candidate)) continue;
+                if (OperatingSystem.IsWindows())
+                {
+                    var e = Path.GetExtension(candidate);
+                    if (e.Equals(".bat", StringComparison.OrdinalIgnoreCase) || e.Equals(".cmd", StringComparison.OrdinalIgnoreCase)) continue;
+                    return candidate;
+                }
+                if ((File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0)
+                    return candidate;
+            }
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// Reads a stream as lines of bytes, split on <c>\n</c>, a <c>\r</c> before it removed (§3.1). A line longer than
+/// <see cref="MaxLine"/> bytes (its <c>\n</c> and a <c>\r</c> before it not counted) is not parsed (§3.2): it is yielded as
+/// null, and no more than the limit of it is ever held.
+/// </summary>
 internal static class LineReader
 {
-    public static async IAsyncEnumerable<byte[]> ReadAsync(Stream stream, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    public const int MaxLine = 16 * 1024 * 1024;
+
+    public static async IAsyncEnumerable<byte[]?> ReadAsync(Stream stream, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct,
+        int maxLine = MaxLine)
     {
         var buffer = new byte[64 * 1024];
         var line = new MemoryStream();
+        var overlong = false;
         int n;
         while ((n = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
         {
             var start = 0;
-            int nl;
-            while ((nl = Array.IndexOf(buffer, (byte)'\n', start, n - start)) >= 0)
+            while (start < n)
             {
-                line.Write(buffer, start, nl - start);
-                yield return Take(line);
+                var nl = Array.IndexOf(buffer, (byte)'\n', start, n - start);
+                var end = nl < 0 ? n : nl;
+                // Room for one byte more than the limit: a \r before the \n is not counted.
+                if (!overlong && line.Length + (end - start) > (long)maxLine + 1) overlong = true;
+                if (overlong) line.SetLength(0);
+                else line.Write(buffer, start, end - start);
+                if (nl < 0) break;
+                yield return Take(line, ref overlong, maxLine);
                 start = nl + 1;
             }
-            line.Write(buffer, start, n - start);
         }
-        if (line.Length > 0) yield return Take(line); // a last line without its \n
+        if (line.Length > 0 || overlong) yield return Take(line, ref overlong, maxLine); // a last line without its \n
     }
 
-    private static byte[] Take(MemoryStream line)
+    private static byte[]? Take(MemoryStream line, ref bool overlong, int maxLine)
     {
         var bytes = line.ToArray();
         line.SetLength(0);
-        return bytes.Length > 0 && bytes[^1] == '\r' ? bytes[..^1] : bytes;
+        if (bytes.Length > 0 && bytes[^1] == '\r') bytes = bytes[..^1];
+        var tooLong = overlong || bytes.Length > maxLine;
+        overlong = false;
+        return tooLong ? null : bytes;
     }
 }
 

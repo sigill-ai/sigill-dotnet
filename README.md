@@ -872,7 +872,9 @@ dotnet tool install --global --add-source ./nupkg Sigill.Sdk.McpGateway
 Optional members: `baseUrl` (https; http only to a loopback host), `activity` (default `mcp-session`),
 `timestampPolicy` (all four members), `qualified`, `deliver` (default `true`), `disclosePolicy`, and
 `callTimeoutSeconds` (default 300). The API key comes from the environment variable `SIGILL_API_KEY` only, and is
-removed from every server's environment.
+removed from every server's environment. A bare `command` is looked up in `PATH` only, never in the working
+directory; on Windows, batch files such as `npx.cmd` are not found by name: use `"command": "cmd"` with
+`"args": ["/c", "npx", …]`, or the file's full path.
 
 **Pin** the tools. Each tool is named `mcp__<server>__<tool>` everywhere Sigill sees it. `pin` starts each server,
 lists its tools and prints the `Tool` entities to paste into `cedar.entities` of your control set; each pins the

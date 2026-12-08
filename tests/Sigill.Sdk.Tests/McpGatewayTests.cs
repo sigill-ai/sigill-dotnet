@@ -7,10 +7,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipelines;
 using System.Linq;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -27,7 +29,7 @@ public class McpGatewayTests
     private static readonly string FakeServer = Path.Combine(AppContext.BaseDirectory, "Sigill.Sdk.McpGateway.FakeServer.dll");
     private static string Vector16 => Path.Combine(SpecRoot.TestVectorsDir, "16-mcp-gateway");
 
-    private static readonly string[] ToolNames = { "read_file", "write_file", "wipe", "changed", "undeclared", "sleep", "exit", "progress", "rpc_error", "env" };
+    private static readonly string[] ToolNames = { "read_file", "write_file", "wipe", "changed", "undeclared", "sleep", "exit", "progress", "rpc_error", "env", "stall" };
 
     private static string ToolsList() =>
         new JsonObject { ["tools"] = new JsonArray(ToolNames.Select(n => (JsonNode)new JsonObject
@@ -116,14 +118,18 @@ public class McpGatewayTests
         private readonly Pipe _out = new(new PipeOptions(pauseWriterThreshold: 0));
         private readonly Stream _toGateway;
         private readonly StreamReader _fromGateway;
-        public StringWriter Stderr { get; } = new();
+        private readonly StringWriter _stderr = new();
+        private readonly TextWriter _syncStderr;
+        /// <summary>The gateway's stderr so far (read under the synchronized writer's lock).</summary>
+        public string Stderr { get { lock (_syncStderr) return _stderr.ToString(); } }
         public AgentRunTests.StubSealer Sealer { get; } = new() { GenTime = () => DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) };
         public CancellationTokenSource Abort { get; } = new();
         public AgentRun? Run { get; private set; }
         public Task<int> Exit { get; }
 
-        public Session(string config, string command = "run")
+        public Session(string config, string command = "run", Func<HttpMessageHandler, HttpMessageHandler>? wrap = null)
         {
+            _syncStderr = TextWriter.Synchronized(_stderr);
             _toGateway = _in.Writer.AsStream();
             _fromGateway = new StreamReader(_out.Reader.AsStream(), new UTF8Encoding(false));
             Exit = Task.Run(async () =>
@@ -131,7 +137,7 @@ public class McpGatewayTests
                 try
                 {
                     return await Program.RunAsync(new[] { command, "--config", config }, _in.Reader.AsStream(), _out.Writer.AsStream(),
-                        TextWriter.Synchronized(Stderr), "test-api-key", Sealer, TestEngine.Shared, Abort.Token, r => Run = r);
+                        _syncStderr, "test-api-key", wrap?.Invoke(Sealer) ?? Sealer, TestEngine.Shared, Abort.Token, r => Run = r);
                 }
                 finally { await _out.Writer.CompleteAsync(); }
             });
@@ -174,7 +180,22 @@ public class McpGatewayTests
 
     private static string RefusalReason(string answer) => JsonNode.Parse(answer)!["result"]!["_meta"]!["ai.sigill/refusal"]!["reason"]!.GetValue<string>();
     private static bool RunHalted(string answer) => JsonNode.Parse(answer)!["result"]!["_meta"]!["ai.sigill/refusal"]!["runHalted"]!.GetValue<bool>();
-    private static string ServerCalls(Session s) => string.Join("\n", s.Stderr.ToString().Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.StartsWith("[fs] call ", StringComparison.Ordinal)));
+    private static async Task WaitForAsync(Func<bool> condition, string what)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (clock.Elapsed > TimeSpan.FromSeconds(30)) throw new TimeoutException("waited 30 s for " + what);
+            await Task.Delay(20);
+        }
+    }
+
+    private static int Count(string text, string part) => text.Split(part).Length - 1;
+
+    private static string CallLine(int id, string tool, string arguments = "{}") =>
+        $$"""{"jsonrpc":"2.0","id":{{id}},"method":"tools/call","params":{"name":"{{tool}}","arguments":""" + arguments + "}}";
+
+    private static string ServerCalls(Session s) => string.Join("\n", s.Stderr.Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.StartsWith("[fs] call ", StringComparison.Ordinal)));
 
     [Fact]
     public async Task An_allowed_call_is_sealed_forwarded_and_its_sealed_result_relayed()
@@ -311,18 +332,33 @@ public class McpGatewayTests
     }
 
     [Fact]
-    public async Task Progress_passes_as_numbers_only_and_the_api_key_never_reaches_a_server()
+    public async Task Progress_passes_as_numbers_only_and_stderr_never_holds_the_api_key()
     {
         var s = new Session(Config());
         await s.SendAsync("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp__fs__progress","arguments":{},"_meta":{"progressToken":"tok","other":"x"}}}""");
         (await s.NextAsync()).Should().Be("""{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1,"progressToken":"tok","total":2}}""");
         JsonNode.Parse((await s.NextAsync())!)!["id"]!.GetValue<int>().Should().Be(1, "then the result; the other token's progress is dropped");
 
-        Environment.SetEnvironmentVariable("Sigill_Api_Key", "must-not-pass");
-        try { JsonNode.Parse(await s.CallAsync(2, "mcp__fs__env"))!["result"]!["content"]![0]!["text"]!.GetValue<string>().Should().Be("FAKE_ENV"); }
-        finally { Environment.SetEnvironmentVariable("Sigill_Api_Key", null); }
         (await s.CloseAsync()).Should().Be(0);
-        s.Stderr.ToString().Should().Contain("[fs] fake server ready").And.NotContain("test-api-key");
+        s.Stderr.Should().Contain("[fs] fake server ready").And.NotContain("test-api-key");
+    }
+
+    [Fact]
+    public async Task The_api_key_variable_in_any_ascii_case_never_reaches_a_server()
+    {
+        // Set before the server starts, so the server would inherit them: the fake server reports what it can see.
+        var names = OperatingSystem.IsWindows() ? new[] { "Sigill_Api_Key" } : new[] { "SIGILL_API_KEY", "sigill_api_key", "Sigill_Api_Key" };
+        foreach (var n in names) Environment.SetEnvironmentVariable(n, "must-not-pass");
+        try
+        {
+            var s = new Session(Config());
+            JsonNode.Parse(await s.CallAsync(2, "mcp__fs__env"))!["result"]!["content"]![0]!["text"]!.GetValue<string>().Should().Be("FAKE_ENV");
+            (await s.CloseAsync()).Should().Be(0);
+        }
+        finally
+        {
+            foreach (var n in names) Environment.SetEnvironmentVariable(n, null);
+        }
     }
 
     [Fact]
@@ -344,7 +380,7 @@ public class McpGatewayTests
         var s = new Session(Config(c => c["servers"] = servers), "pin");
         (await s.Exit.WaitAsync(TimeSpan.FromSeconds(60))).Should().Be(0);
         (await s.ReadToEndAsync()).Should().Be(File.ReadAllText(Path.Combine(Vector16, "pin-output.txt"), new UTF8Encoding(false)));
-        s.Stderr.ToString().Should().Contain("server my_tools: dropped tools/list entry 2 (not_object)");
+        s.Stderr.Should().Contain("server my_tools: dropped tools/list entry 2 (not_object)");
 
         servers.Add(Server("broken", Tools("broken")));
         var failed = new Session(Config(c => c["servers"] = servers.DeepClone()), "pin");
@@ -357,7 +393,7 @@ public class McpGatewayTests
     {
         var s = new Session(Config());
         await s.SendAsync("""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mcp__fs__sleep"}}""");
-        while (!ServerCalls(s).Contains("sleep")) await Task.Delay(20); // forwarded
+        await WaitForAsync(() => ServerCalls(s).Contains("sleep"), "the call to be forwarded");
         await s.SendAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}""");
         // Id 5 is no longer outstanding: it can be used again, and nothing is ever answered for the cancelled call.
         await s.SendAsync("""{"jsonrpc":"2.0","id":5,"method":"ping"}""");
@@ -419,5 +455,179 @@ public class McpGatewayTests
         GatewayConfig.IsApiKeyName("sigill_Api_KEY").Should().BeTrue();
         GatewayConfig.IsApiKeyName("SIG\u0131LL_API_KEY").Should().BeFalse("U+0131 upper-cases to I, but not in ASCII");
         GatewayConfig.IsApiKeyName("SIGILL_API_KEY_2").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_control_set_without_entities_is_served()
+    {
+        var doc = JsonNode.Parse(ControlSet(mode: "observe"))!.AsObject();
+        doc["cedar"]!.AsObject().Remove("entities"); // optional in Control Set v2: no tool is declared, none consequential
+        var s = new Session(Config(controlSet: doc.ToJsonString()));
+        (await s.CallAsync(1, "mcp__fs__read_file")).Should().Contain("isError\":false");
+        (await s.CloseAsync()).Should().Be(0);
+        s.StepTypes().Should().Equal("run_start", "tool_call", "tool_result", "run_end");
+    }
+
+    [Fact]
+    public void A_bare_command_is_looked_up_in_absolute_path_directories_only()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "sigill-path-" + Guid.NewGuid().ToString("N"));
+        string Dir(string name) { var d = Path.Combine(root, name); Directory.CreateDirectory(d); return d; }
+        string Plant(string dir, string file, bool executable = true)
+        {
+            var f = Path.Combine(dir, file);
+            File.WriteAllText(f, "#!/bin/sh\n");
+            if (!OperatingSystem.IsWindows() && executable) File.SetUnixFileMode(f, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return f;
+        }
+        var exe = OperatingSystem.IsWindows() ? "srv.exe" : "srv";
+        var (a, b) = (Dir("a"), Dir("b"));
+        Plant(a, exe);
+        var inB = Plant(b, exe);
+        var sep = Path.PathSeparator;
+        CommandPath.Resolve("srv", $"relative{sep}{b}{sep}{a}", ".COM;.EXE;.BAT;.CMD").Should().Be(inB);
+        CommandPath.Resolve("srv", "relative", ".EXE").Should().BeNull("a relative PATH entry is never searched");
+        CommandPath.Resolve("srv", null, null).Should().BeNull();
+        var c = Dir("c");
+        if (OperatingSystem.IsWindows()) Plant(c, "srv.cmd"); // batch files are not found by name
+        else Plant(c, "srv", executable: false);              // nor is a file that is not executable
+        CommandPath.Resolve("srv", c, ".COM;.EXE;.BAT;.CMD").Should().BeNull();
+        Directory.Delete(root, recursive: true);
+    }
+
+    [Fact]
+    public async Task A_bare_command_in_the_working_or_gateway_directory_but_not_in_path_is_not_run()
+    {
+        var name = "planted-" + Guid.NewGuid().ToString("N");
+        var file = name + (OperatingSystem.IsWindows() ? ".exe" : "");
+        var planted = new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory }.Distinct().Select(d => Path.Combine(d, file)).ToList();
+        foreach (var f in planted)
+        {
+            File.WriteAllText(f, "#!/bin/sh\necho planted >&2\n");
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(f, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        try
+        {
+            var stderr = new StringWriter();
+            var config = Config(c => c["servers"] = new JsonArray(new JsonObject { ["name"] = "fs", ["command"] = name }));
+            (await Program.RunAsync(new[] { "run", "--config", config }, Stream.Null, Stream.Null, stderr, "k", null, TestEngine.Shared, default))
+                .Should().Be(1);
+            stderr.ToString().Should().Contain("server fs: failed to start (command not found in PATH)").And.NotContain("planted");
+        }
+        finally { foreach (var f in planted) File.Delete(f); }
+    }
+
+    [Fact]
+    public void A_deep_line_is_checked_in_linear_time_and_its_id_still_read()
+    {
+        var levels = 400_000;
+        var deep = Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":9,"method":"ping","params":{"a":""" + new string('[', levels) + new string(']', levels) + "}}");
+        var clock = Stopwatch.StartNew();
+        var parsed = Json.Parse(deep);
+        (parsed.Kind, parsed.LooseId?.Key).Should().Be((LineKind.NotStrict, "n9"));
+        Json.Parse(Encoding.UTF8.GetBytes(new string('[', levels))).Kind.Should().Be(LineKind.NotJson);
+        clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "a document over this depth would take minutes");
+        // Exactly one id member counts; a duplicate makes the id null.
+        Json.Parse(Encoding.UTF8.GetBytes("""{"id":1,"id":1,"a":""" + new string('[', 70) + new string(']', 70) + "}")).LooseId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task The_line_reader_never_holds_more_than_the_limit()
+    {
+        var input = "0123456789\n0123456789\r\n01234567890\nabc\n" + new string('x', 100) + "\nend";
+        var lines = new List<string?>();
+        await foreach (var l in LineReader.ReadAsync(new MemoryStream(Encoding.ASCII.GetBytes(input)), default, maxLine: 10))
+            lines.Add(l is null ? null : Encoding.ASCII.GetString(l));
+        lines.Should().Equal("0123456789", "0123456789", null, "abc", null, "end");
+    }
+
+    [Fact]
+    public async Task A_client_line_over_16_MiB_is_a_parse_error_and_one_of_exactly_16_MiB_is_read()
+    {
+        static string Ping(int id, int size)
+        {
+            var head = $$"""{"jsonrpc":"2.0","id":{{id}},"method":"ping","params":{"p":""";
+            return head + "\"" + new string('x', size - head.Length - 4) + "\"}}";
+        }
+        var s = new Session(Config());
+        await s.SendAsync(Ping(1, LineReader.MaxLine));
+        (await s.NextAsync()).Should().Be("""{"id":1,"jsonrpc":"2.0","result":{}}""");
+        await s.SendAsync(Ping(2, LineReader.MaxLine + 1));
+        (await s.NextAsync()).Should().Be("""{"error":{"code":-32700,"message":"Parse error"},"id":null,"jsonrpc":"2.0"}""");
+        await s.SendAsync("""{"jsonrpc":"2.0","id":3,"method":"ping"}""");
+        (await s.NextAsync()).Should().Be("""{"id":3,"jsonrpc":"2.0","result":{}}""");
+        (await s.CloseAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_call_queued_behind_a_blocked_writer_is_dropped_when_a_halt_is_sealed_first()
+    {
+        var release = Path.Combine(Path.GetTempPath(), "sigill-release-" + Guid.NewGuid().ToString("N"));
+        var s = new Session(Config());
+        int Allowed() => Count(s.Stderr, "): allowed");
+        // 1: the server stops reading its stdin. 2: larger than any pipe buffer, so the writer blocks on it. 3: queued behind it.
+        await s.SendAsync(CallLine(1, "mcp__fs__stall", "{\"release\":" + JsonSerializer.Serialize(release) + "}"));
+        await WaitForAsync(() => ServerCalls(s).Contains("call stall"), "the server to stall");
+        await s.SendAsync(CallLine(2, "mcp__fs__read_file", "{\"data\":\"" + new string('x', 4 * 1024 * 1024) + "\"}"));
+        await WaitForAsync(() => Allowed() == 2, "call 2 to be allowed and queued");
+        await s.SendAsync(CallLine(3, "mcp__fs__read_file"));
+        await WaitForAsync(() => Allowed() == 3, "call 3 to be allowed and queued");
+        // 4: the halt is sealed while 3 is still queued.
+        await s.SendAsync(CallLine(4, "mcp__fs__wipe"));
+        var halt = (await s.NextAsync())!;
+        JsonNode.Parse(halt)!["id"]!.GetValue<int>().Should().Be(4);
+        (RefusalReason(halt), RunHalted(halt)).Should().Be(("rule", true));
+
+        File.WriteAllText(release, "");
+        var rest = new Dictionary<int, string>();
+        for (var i = 0; i < 3; i++)
+        {
+            var line = (await s.NextAsync())!;
+            rest[JsonNode.Parse(line)!["id"]!.GetValue<int>()] = RefusalReason(line);
+        }
+        rest.Should().Equal(new Dictionary<int, string> { [1] = "halted", [2] = "halted", [3] = "halted" });
+        (await s.CloseAsync()).Should().Be(0);
+        File.Delete(release);
+        ServerCalls(s).Should().Be("[fs] call stall\n[fs] call read_file", "call 3 was never written");
+        s.StepTypes().Should().Equal("run_start", "tool_call", "tool_call", "tool_call", "tool_call", "authorization", "run_end");
+    }
+
+    /// <summary>Holds every request to the sealing service until released.</summary>
+    private sealed class Gate(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _entered;
+        public int Entered => Volatile.Read(ref _entered);
+        public void Open() => _open.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _entered);
+            await _open.Task;
+            return await base.SendAsync(request, ct);
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_first_calls_start_the_run_once_and_take_a_failed_starts_outcome()
+    {
+        Gate? gate = null;
+        var s = new Session(Config(), wrap: inner => gate = new Gate(inner));
+        s.Sealer.FailOnCall = 0;
+        s.Sealer.FailAlways = true;
+        await s.SendAsync(CallLine(1, "mcp__fs__read_file"));
+        await WaitForAsync(() => gate?.Entered == 1, "the start to reach the sealing service");
+        await s.SendAsync(CallLine(2, "mcp__fs__read_file"));
+        await s.SendAsync(CallLine(3, "mcp__fs__read_file"));
+        await WaitForAsync(() => Count(s.Stderr, "waits for the run's start") == 2, "calls 2 and 3 to wait for that start");
+        gate!.Open();
+        var reasons = new List<string>();
+        for (var i = 0; i < 3; i++) reasons.Add(RefusalReason((await s.NextAsync())!));
+        reasons.Should().Equal("unavailable", "unavailable", "unavailable");
+        s.Sealer.Requests.Should().HaveCount(1, "one start, whose outcome the waiting calls took");
+        RefusalReason(await s.CallAsync(4, "mcp__fs__read_file")).Should().Be("unavailable");
+        s.Sealer.Requests.Should().HaveCount(2, "a later call starts again");
+        (await s.CloseAsync()).Should().Be(0);
+        ServerCalls(s).Should().BeEmpty();
     }
 }
