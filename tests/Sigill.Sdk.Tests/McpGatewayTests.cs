@@ -413,6 +413,9 @@ public class McpGatewayTests
         ("call timeout", c => c["callTimeoutSeconds"] = 0),
         ("not a v2 control set", c => c["controlSet"] = Path.Combine(SpecRoot.TestVectorsDir, "11-policy-control-set", "control-set.json")),
         ("no servers", c => c["servers"] = new JsonArray()),
+        ("certificateId in braces", c => c["certificateId"] = "{11111111-2222-3333-4444-555555555555}"),
+        ("certificateId without hyphens", c => c["certificateId"] = "11111111222233334444555555555555"),
+        ("certificateId with spaces", c => c["certificateId"] = " 11111111-2222-3333-4444-555555555555"),
     }.Select(x => new object[] { x.Name, x.Change });
 
     [Theory]
@@ -423,6 +426,16 @@ public class McpGatewayTests
         var code = await Program.RunAsync(new[] { "run", "--config", Config(change) }, Stream.Null, Stream.Null, stderr, "k", null, TestEngine.Shared, default);
         code.Should().Be(2, name + ": " + stderr);
         stderr.ToString().Should().Contain("invalid configuration");
+    }
+
+    [Fact]
+    public async Task A_certificate_id_in_upper_case_is_accepted()
+    {
+        // The configuration is valid, so the missing API key is what stops it (both exit 2; stderr says which).
+        var stderr = new StringWriter();
+        var config = Config(c => c["certificateId"] = "ABCDEF01-2222-3333-4444-555555555555");
+        (await Program.RunAsync(new[] { "run", "--config", config }, Stream.Null, Stream.Null, stderr, null, null, TestEngine.Shared, default)).Should().Be(2);
+        stderr.ToString().Should().Contain("SIGILL_API_KEY is not set").And.NotContain("invalid configuration");
     }
 
     [Fact]

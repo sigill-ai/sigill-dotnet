@@ -54,7 +54,10 @@ internal sealed record GatewayConfig
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
             || !(uri.Scheme == "https" || uri.Scheme == "http" && uri.Host is "localhost" or "127.0.0.1" or "[::1]"))
             throw new ConfigException("baseUrl must be an https URL (http only to localhost, 127.0.0.1 or [::1])");
-        if (!Guid.TryParseExact(Str(root, "certificateId", required: true), "D", out var certificateId))
+        // Exactly 8-4-4-4-12 hex digits, either case: no braces, no surrounding spaces (which TryParseExact would trim).
+        var certificateText = Str(root, "certificateId", required: true)!;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(certificateText, @"^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\z")
+            || !Guid.TryParseExact(certificateText, "D", out var certificateId))
             throw new ConfigException("certificateId must be a certificate id (a UUID)");
         var agent = Obj(root, "agent", required: true)!.Value;
         Members(agent, "agent", "id", "version");
