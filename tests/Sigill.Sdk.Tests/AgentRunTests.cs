@@ -87,7 +87,7 @@ public partial class AgentRunTests
         return (objects, pars.Where(p => !digests.ContainsKey(p)).ToList(), digests.Keys.Where(k => !pars.Contains(k)).ToList());
     }
 
-    private static Task<BlindObjectsVerdict> StubVerify(JsonObject signature, IReadOnlyDictionary<string, string> digests, CancellationToken _)
+    internal static Task<BlindObjectsVerdict> StubVerify(JsonObject signature, IReadOnlyDictionary<string, string> digests, CancellationToken _)
     {
         var entry = ClassicalEntry(signature);
         var prot = entry["protected"]!.GetValue<string>();
@@ -464,7 +464,7 @@ public partial class AgentRunTests
     // ── Recorder ─────────────────────────────────────────────────────────────
 
     /// <summary>A sign-hashes endpoint that signs with the stub and records every request.</summary>
-    private sealed class StubSealer : HttpMessageHandler
+    internal sealed class StubSealer : HttpMessageHandler
     {
         public List<JsonObject> Requests { get; } = new();
         public List<string?> Keys { get; } = new();

@@ -12,18 +12,19 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Sigill.Sdk.Internal;
+using Sigill.Sdk.McpGateway;
 using Xunit;
 
 namespace Sigill.Sdk.Tests;
 
 /// <summary>
-/// Vector 16 (spec/agent-mcp-gateway-v1.md): what the SDK can already check — strict parsing with the SDK's own strict
-/// parser, tool-id reading with the spec's pattern, and the digests the gateway hands the guard with the SDK's
-/// canonicalizer. Checks that need the gateway itself are pending until it exists (phase 2).
+/// Vector 16 (spec/agent-mcp-gateway-v1.md): strict parsing with the SDK's own strict parser and the gateway's, tool-id
+/// reading with the spec's pattern and the gateway's, the digests the gateway hands the guard with the SDK's canonicalizer,
+/// and the gateway's pure functions: the client's tools/list, dropped entries, pin output, argument and result bytes,
+/// refusals and the gateway's own answers.
 /// </summary>
 public class McpGatewayVectorTests
 {
-    private const string Pending = "pending phase 2: needs the gateway (spec/agent-mcp-gateway-v1.md)";
     // \z, not $: $ also matches before a trailing newline.
     private static readonly Regex ToolId = new(@"^mcp__([A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*)__([A-Za-z0-9_.-]{1,128})\z");
     private static string Dir => Path.Combine(SpecRoot.TestVectorsDir, "16-mcp-gateway");
@@ -135,10 +136,148 @@ public class McpGatewayVectorTests
         Sha256(canonical).Should().Be(Str(want["resultSha256"]));
     }
 
-    [Fact(Skip = Pending)]
-    public void Dropped_entries_client_list_pin_format_refusals_and_gateway_answers()
+    // ── The gateway's pure functions (phase 2) ──
+
+    private static byte[] Utf8(string s) => Encoding.UTF8.GetBytes(s);
+    private static JsonElement Element(string text) => JsonDocument.Parse(text).RootElement.Clone();
+    private static byte[] JcsOf(JsonNode? n) => Json.Jcs((JsonObject)n!.DeepClone());
+
+    private sealed record View(bool Running, IReadOnlyDictionary<string, KeptTool>? Kept) : IServerView;
+
+    /// <summary>Each configured server's list as the gateway reads it: null for a list that fails.</summary>
+    private static List<(string Server, ServerTools? Tools)> Lists() =>
+        Cases["servers"]!.AsArray().Select(Str).Select(server =>
+        {
+            var parsed = Json.Parse(File.ReadAllBytes(Path.Combine(Dir, "tools-list", server + ".json")));
+            var page = parsed.Kind == LineKind.Strict ? ToolLists.Page(parsed.Root) : null;
+            return (server, page is { } p ? ToolLists.Process(server, p.Tools) : null);
+        }).ToList();
+
+    [Theory]
+    [InlineData("accept", true)]
+    [InlineData("reject", false)]
+    public void The_gateways_strict_parser_matches_the_vector(string kind, bool strict)
     {
-        // The client's tools/list (§4.4), pin formatting (§10.2), refusals (§7) and the gateway's own answers (§3.4)
-        // are checked against expected.json once the gateway is implemented.
+        foreach (var c in Cases["strictJson"]![kind]!.AsArray())
+        {
+            var parsed = Json.Parse(Utf8(Str(c!["text"])));
+            (parsed.Kind == LineKind.Strict).Should().Be(strict, Str(c["name"]));
+            // Whatever is strict, the gateway can canonicalize and list: 64 levels included.
+            if (strict) ToolLists.ClientResult(new[] { ToolLists.Process("s", ToolLists.Page(parsed.Root)!.Value.Tools).Kept }).Should().NotBeNull();
+        }
+    }
+
+    [Fact]
+    public void The_gateway_forms_and_reads_tool_ids_and_names()
+    {
+        foreach (var p in Expected["toolIds"]!["pairs"]!.AsArray())
+        {
+            ToolIds.Form(Str(p!["server"]), Str(p["tool"])).Should().Be(Str(p["toolId"]));
+            ToolIds.IsServerName(Str(p["server"])).Should().BeTrue();
+            ToolIds.IsToolName(Str(p["tool"])).Should().BeTrue();
+        }
+        foreach (var p in Expected["toolIds"]!["parse"]!.AsArray())
+        {
+            ToolIds.TryRead(Str(p!["toolId"]), out var server, out var tool).Should().Be(p["invalid"] is null, Str(p["toolId"]));
+            if (p["invalid"] is null) (server, tool).Should().Be((Str(p["server"]), Str(p["tool"])));
+        }
+        Cases["toolIds"]!["invalidServers"]!.AsArray().Select(Str).Should().OnlyContain(s => !ToolIds.IsServerName(s));
+        Cases["toolIds"]!["invalidTools"]!.AsArray().Select(Str).Should().OnlyContain(t => !ToolIds.IsToolName(t));
+    }
+
+    [Fact]
+    public void Kept_and_dropped_entries_failed_lists_and_the_client_tools_list()
+    {
+        var lists = Lists();
+        lists.Where(l => l.Tools is null).Select(l => l.Server).Should().Equal(Expected["failedServers"]!.AsArray().Select(Str));
+        var kept = lists.Where(l => l.Tools is not null).SelectMany(l => l.Tools!.Kept.Select(k => (l.Server, k))).ToList();
+        var want = Expected["definitions"]!.AsArray();
+        kept.Should().HaveCount(want.Count);
+        foreach (var (w, (server, k)) in want.Zip(kept))
+        {
+            (server, k.Index, k.ToolId, k.DefinitionSha256).Should().Be((Str(w!["server"]), w["index"]!.GetValue<int>(), Str(w["toolId"]), Str(w["definitionSha256"])));
+            k.Definition.Should().Equal(Utf8(Str(w["canonical"])));
+        }
+        lists.Where(l => l.Tools is not null).SelectMany(l => l.Tools!.Dropped.Select(d => $"{l.Server}/{d.Index}/{d.Reason}"))
+            .Should().Equal(Expected["dropped"]!.AsArray().Select(d => $"{Str(d!["server"])}/{d["index"]}/{Str(d["reason"])}"));
+
+        var client = ToolLists.ClientResult(lists.Select(l => l.Tools?.Kept ?? Array.Empty<KeptTool>()));
+        Json.Jcs(client).Should().Equal(Utf8(Str(Expected["clientToolsListResult"])));
+
+        foreach (var c in Cases["invalidLists"]!.AsArray())
+            ToolLists.Page(Element(Str(c!["text"]))).Should().BeNull(Str(c["name"]));
+        Expected["invalidLists"]!.AsArray().Select(Str).Should().Equal(Cases["invalidLists"]!.AsArray().Select(c => Str(c!["name"])));
+    }
+
+    [Fact]
+    public void Pin_output_is_exact()
+    {
+        var kept = Lists().Where(l => l.Tools is not null).SelectMany(l => l.Tools!.Kept);
+        Utf8(ToolLists.PinOutput(kept)).Should().Equal(File.ReadAllBytes(Path.Combine(Dir, "pin-output.txt")));
+        ToolLists.PinOutput(Array.Empty<KeptTool>()).Should().Be("[\n\n]\n");
+    }
+
+    [Fact]
+    public void The_gateway_passes_on_and_seals_argument_and_result_bytes()
+    {
+        foreach (var c in Cases["arguments"]!.AsArray())
+        {
+            var text = c!["text"]?.GetValue<string>();
+            var bytes = Messages.ArgumentBytes(text is null ? null : Element(text));
+            bytes.Should().Equal(Utf8(Str(Find("arguments", Str(c["name"]))["canonical"])), Str(c["name"]));
+        }
+        foreach (var c in Cases["results"]!.AsArray())
+        {
+            var want = Find("results", Str(c!["name"]));
+            var bytes = Messages.ResultBytes(Element(Str(c["text"])));
+            if (want["invalid"] is not null) bytes.Should().BeNull(Str(c["name"]));
+            else bytes.Should().Equal(Utf8(Str(want["canonical"])), Str(c["name"]));
+        }
+    }
+
+    [Fact]
+    public void Refusals_are_exact()
+    {
+        foreach (var c in Cases["refusals"]!.AsArray())
+        {
+            var rules = c!["rules"]?.AsArray().Select(Str).ToList();
+            var refusal = Messages.Refusal(c["id"]!.DeepClone(), Str(c["reason"]), rules, c["runHalted"]!.GetValue<bool>());
+            Json.Jcs(refusal).Should().Equal(JcsOf(Find("refusals", Str(c["name"]))["message"]), Str(c["name"]));
+        }
+    }
+
+    [Fact]
+    public void The_gateways_own_answers_are_exact()
+    {
+        var version = Str(Cases["gatewayVersion"]);
+        var outstanding = Cases["gatewayAnswers"]!["outstanding"]!.AsArray()
+            .Select(n => Json.ValidId(Element($"[{n!.ToJsonString()}]")[0])!.Key).ToHashSet();
+        var views = Lists().ToDictionary(l => l.Server,
+            l => (IServerView)new View(true, l.Tools?.Kept.ToDictionary(k => k.Name, StringComparer.Ordinal)));
+        IServerView? Lookup(string server) => views.TryGetValue(server, out var v) ? v : null;
+        JsonObject? CallAnswer(ClientMessage.Request r) =>
+            CallChecks.Target(r.Id, r.Params, Lookup) is var (answer, server, tool) && answer is null
+                ? CallChecks.Entry(r.Id, r.Params, Lookup(server!)!, tool!).Answer : answer;
+
+        foreach (var c in Cases["gatewayAnswers"]!["lines"]!.AsArray())
+        {
+            var name = Str(c!["name"]);
+            JsonObject? answer = ClientMessage.Classify(Utf8(Str(c["line"])), outstanding.Contains) switch
+            {
+                ClientMessage.Answer a => a.Message,
+                ClientMessage.Request r when Messages.OwnAnswer(r, version) is { } own => own,
+                ClientMessage.Request { Method: "tools/call" } r => CallAnswer(r),
+                _ => null,
+            };
+            var want = Expected["gatewayAnswers"]!.AsArray().Single(a => Str(a!["name"]) == name)!["message"];
+            if (want is null) answer.Should().BeNull(name);
+            else Json.Jcs(answer!).Should().Equal(JcsOf(want), name);
+        }
+
+        // A server that has exited (or failed to initialize): its tools are answered Server not running.
+        var call = (ClientMessage.Request)ClientMessage.Classify(
+            Utf8("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp__fs__read_file"}}"""), _ => false);
+        CallChecks.Target(call.Id, call.Params, _ => new View(false, null)).Answer!.ToJsonString()
+            .Should().Be("""{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Server not running"}}""");
     }
 }
