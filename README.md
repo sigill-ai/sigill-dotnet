@@ -974,6 +974,71 @@ HTTP transports, OAuth sign-in, asking a person for approval (a rule that needs 
 recording model calls. The guard protects only the path through the gateway: keep the agent from reaching the servers,
 the configuration, the control set and the API key any other way.
 
+## MCP server guard: the guard inside your own server
+
+When the MCP server is yours — a product offered to agents, many tenants in one process — the guard goes inside it
+instead ([spec](spec/agent-mcp-server-middleware-v1.md)). Package `Sigill.Sdk.McpServer` (from 0.19.0) is one call-tool
+filter for a server built with the official [C# SDK](https://github.com/modelcontextprotocol/csharp-sdk)
+(`ModelContextProtocol` 2.x): each `tools/call` is sealed and decided before its tool runs, a refused call never reaches
+the tool, and the result is sealed after it. The tools contain no Sigill code.
+
+```sh
+dotnet add package Sigill.Sdk.McpServer
+```
+
+```csharp
+using Sigill.Sdk.McpServer;
+
+var controlSets = new CachedControlSets((run, ct) =>          // yours: the control set this client approved,
+    mandates.FindAsync(run.Tenant, run.Client, ct));          // or null when it has given agents no mandate
+
+var guard = new SigillMcpGuard(new SigillMcpGuardOptions
+{
+    Client = sigill, CertificateId = certificateId,
+    ResolveRunContext = (context, ct) =>                      // yours: read the authenticated request (context.User)
+    {
+        var caller = Authenticate(context);
+        return new(new McpRunContext { Session = caller.SessionId, Agent = agent,
+                                       Tenant = caller.Firm, Client = caller.Client, User = caller.User });
+    },
+    ControlSets = controlSets.ResolveAsync,                   // asked once per run; cached for 5 minutes
+    OnMissing = "deny",                                       // no mandate: refuse — or deny_consequential, observe
+    ClassifyTool = name => new ToolClass(writes.Contains(name) ? "write" : "read", writes.Contains(name)),
+    OnRunEnd = (session, bundle) => Store(session, bundle),   // keep it with your own records
+    OnError = (stage, error) => log.LogWarning(error, "guard: {Stage} failed", stage),
+});
+
+builder.Services.AddMcpServer()
+    .WithTools<LedgerTools>()                                 // no Sigill code in the tools
+    .WithRequestFilters(filters => filters.AddCallToolFilter(guard.Filter));
+```
+
+- **One run per session.** `McpRunContext.Session` is your key for an agent session; its first tool call starts a run
+  under that client's control set, so the evidence states which mandate applied. A session that is quiet for `IdleTime`
+  (30 minutes) ends as `completed`; `EndSessionAsync(key)` ends it now, and disposing the guard at shutdown ends every
+  open run as `aborted`. A run lives in one process: route a session to one instance.
+- **Refusals** are tool results the model can read — `IsError`, a sentence naming the reason and the rule ids, and
+  `_meta["ai.sigill/refusal"]` — the same as the gateway's.
+- **Fail closed.** When the caller, the mandate or the sealing is not available, the call is refused (`unavailable`)
+  and the tool does not run; a result that cannot be sealed is not returned. `OnError` tells you why; the caller is
+  told nothing more.
+- **No mandate** is recorded too: the run starts under a fixed fallback control set (`sigill-no-mandate`), and with
+  `OnMissing = "deny"` every call is refused by rule `no-mandate`.
+- **Tool definitions.** The tool's `tools/list` entry is sealed with each call as a digest, and a control set can pin
+  it (`SigillMcpGuard.PinEntities`, `DefinitionSha256`): a tool whose description or schema changed is then refused
+  (`tool_changed`) until the control set carries the new digest.
+- **What leaves the process**: digests, tool names, times, decisions and rule ids. Arguments, results, tool
+  definitions, and the tenant, client and user of the run context never do, in any form. Tool names are sent as they
+  are: do not put business data in them.
+
+Not in this version: recording human approvals (a rule that needs a bound approval refuses the call), and runs that
+outlive a process. A tool that throws anything but a protocol error has no result sealed: the library answers for it
+after the filter. Tested against `ModelContextProtocol` 2.4.1.
+
+`dotnet run --project examples/Sigill.Sdk.Examples -- mcp-server` runs a server like this in process
+([`McpLedgerServer.cs`](examples/Sigill.Sdk.Examples/McpLedgerServer.cs)): an accounting firm, two clients with different
+mandates, three tools, and the runs it produced.
+
 ## Error handling
 
 Producer-time errors throw; verification errors are collected. This split is

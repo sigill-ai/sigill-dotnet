@@ -110,6 +110,9 @@ public sealed class AgentRun
     /// <summary>A sealing failure stopped the chain.</summary>
     public bool IsBroken => _broken;
 
+    /// <summary>The Execution Evidence <c>schemaVersion</c> of this run's events: <c>"4"</c> under a v2 policy control set.</summary>
+    public string SchemaVersion => _schemaVersion;
+
     /// <summary><c>run_end</c> has been sealed.</summary>
     public bool IsFinished => _finished;
 
