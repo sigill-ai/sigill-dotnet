@@ -1,8 +1,10 @@
 // Licensed to Sigill under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -46,8 +48,9 @@ public sealed class SigillMcpGuardOptions
     /// <summary>Who a <c>tools/call</c> is for. It fails closed: an exception, or no usable context, refuses the call.</summary>
     public required Func<RequestContext<CallToolRequestParams>, CancellationToken, ValueTask<McpRunContext>> ResolveRunContext { get; init; }
 
-    /// <summary>The control set that applies to a run, or null when the host has none (§8). Asked once per run;
-    /// wrap it in <see cref="CachedControlSets"/> when it is not cheap.</summary>
+    /// <summary>The control set that applies to a run — a Control Set v2 (<see cref="AgentPolicy.ControlSetFromDocument"/>) —
+    /// or null when the host has none (§8). Anything else refuses the call. Asked once per run; wrap it in
+    /// <see cref="CachedControlSets"/> when it is not cheap.</summary>
     public required Func<McpRunContext, CancellationToken, ValueTask<AgentControlSet?>> ControlSets { get; init; }
 
     /// <summary>What a run starts with when <see cref="ControlSets"/> has none: <c>deny</c> (default),
@@ -76,7 +79,8 @@ public sealed class SigillMcpGuardOptions
     public Action<string, AgentRunBundle>? OnRunEnd { get; init; }
 
     /// <summary>(stage, exception) for every failure the guard answers with <c>unavailable</c> — the caller is told
-    /// nothing more. Stage: context, control_set, start, tool_call, tool_result or run_end.</summary>
+    /// nothing more. Stage: context, control_set, start, tool_call, tool, tool_result or run_end. The exception can
+    /// quote the call (a number that has no canonical form): keep it in your own logs.</summary>
     public Action<string, Exception>? OnError { get; init; }
 
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
@@ -85,7 +89,8 @@ public sealed class SigillMcpGuardOptions
 /// <summary>
 /// The guard inside an MCP server (<c>spec/agent-mcp-server-middleware-v1.md</c>): add <see cref="Filter"/> to the
 /// server's call-tool filters and every <c>tools/call</c> is sealed and decided before its tool runs, a refused call
-/// never reaches the tool, and the result is sealed after it. The tools contain no Sigill code.
+/// never reaches the tool, and the result is sealed after it. The tools contain no Sigill code. Add it as the last
+/// call-tool filter, so that nothing changes a call between its decision and its tool.
 /// </summary>
 public sealed class SigillMcpGuard : IAsyncDisposable
 {
@@ -107,12 +112,16 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     private readonly CedarEngine? _ownEngine;
     private readonly Dictionary<string, Session> _sessions = new(StringComparer.Ordinal);
 
-    private sealed class Session(long now)
+    private bool _closed;
+
+    private sealed class Session((string?, string?, string, string?) owner, long now)
     {
+        public readonly (string?, string?, string, string?) Owner = owner; // of the call that opened it: the run is theirs alone
         public readonly SemaphoreSlim Gate = new(1, 1);
         public AgentRun? Run;
         public long Last = now;
         public int Active; // calls in flight: a session whose tool is still running is not idle
+        public volatile bool Ended; // taken out of the table (ended, idle or shut down): nothing more starts on it
     }
 
     public SigillMcpGuard(SigillMcpGuardOptions options)
@@ -127,21 +136,25 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     /// <c>builder.WithRequestFilters(f => f.AddCallToolFilter(guard.Filter))</c>.</summary>
     public McpRequestFilter<CallToolRequestParams, CallToolResult> Filter => next => (context, ct) => CallAsync(context, next, ct);
 
-    /// <summary>Ends the session's run and returns its bundle (null without a run). The next call starts a new run.</summary>
+    /// <summary>Ends the session's run and returns its bundle (null without a run). The next call starts a new run. A
+    /// call of the session that is still in flight is refused, or gets no result (§7.3): end a session when it is quiet.</summary>
     public async Task<AgentRunBundle?> EndSessionAsync(string session, string disposition = "completed")
     {
         Session? state;
-        lock (_sessions) _sessions.Remove(session, out state);
+        lock (_sessions)
+            if (_sessions.Remove(session, out state)) state.Ended = true;
         return state is null ? null : await FinishAsync(session, state, disposition).ConfigureAwait(false);
     }
 
-    /// <summary>Ends every open run as <c>aborted</c>: dispose the guard when the server shuts down.</summary>
+    /// <summary>Ends every open run as <c>aborted</c>: dispose the guard when the server shuts down. Every later call is refused.</summary>
     public async ValueTask DisposeAsync()
     {
         KeyValuePair<string, Session>[] open;
         lock (_sessions)
         {
+            _closed = true;
             open = _sessions.ToArray();
+            foreach (var (_, state) in open) state.Ended = true;
             _sessions.Clear();
         }
         foreach (var (key, state) in open) await FinishAsync(key, state, "aborted").ConfigureAwait(false);
@@ -160,59 +173,96 @@ public sealed class SigillMcpGuard : IAsyncDisposable
             ["parents"] = new JsonArray(),
         }).ToArray());
 
-    /// <summary>Fail closed, and tell the host why: the caller only learns <c>unavailable</c>.</summary>
-    private CallToolResult Failed(string stage, Exception error)
+    private void Notify(string stage, Exception error)
     {
         try { _o.OnError?.Invoke(stage, error); }
         catch (Exception) { /* the host's callback never breaks the server */ }
+    }
+
+    /// <summary>Fail closed, and tell the host why: the caller only learns <c>unavailable</c>.</summary>
+    private CallToolResult Failed(string stage, Exception error)
+    {
+        Notify(stage, error);
         return Refuse("unavailable");
     }
 
     // ── the filter ──────────────────────────────────────────────────────────
 
+    private static readonly Regex ToolName = new("^[A-Za-z0-9_.-]{1,128}$", RegexOptions.CultureInvariant); // Gateway v1 §4.3
+
     private async ValueTask<CallToolResult> CallAsync(RequestContext<CallToolRequestParams> context,
         McpRequestHandler<CallToolRequestParams, CallToolResult> next, CancellationToken ct)
     {
-        if (context.Params?.Name is not { } name) return await next(context, ct).ConfigureAwait(false); // the server rejects it itself
+        string name;
         byte[] arguments;
         byte[]? definition;
         McpRunContext run;
         ToolClass cls;
         try
         {
-            arguments = Jcs(context.Params.Arguments is { } a ? JsonSerializer.SerializeToNode(a, McpJsonUtilities.DefaultOptions)!.AsObject() : new JsonObject());
+            name = context.Params?.Name ?? "";
+            if (!ToolName.IsMatch(name)) throw new ArgumentException("tools/call without a tool name of 1-128 characters A-Z a-z 0-9 _ . -");
+            // The library matched the tool before this filter ran: the name decided is the name of the tool that will run.
+            var matched = context.MatchedPrimitive as McpServerTool;
+            if (matched is not null && matched.ProtocolTool.Name != name)
+                throw new InvalidOperationException("The request's tool name is not the name of the tool the server matched.");
+            var given = new JsonObject();
+            foreach (var (key, value) in context.Params!.Arguments ?? new Dictionary<string, JsonElement>())
+            {
+                RequireExactNumbers(value);
+                given[key] = JsonNode.Parse(value.GetRawText());
+            }
+            arguments = Jcs(given); // the bytes of Gateway v1 §6.2
             run = await _o.ResolveRunContext(context, ct).ConfigureAwait(false);
             if (run is null || string.IsNullOrEmpty(run.Session) || run.Agent is null)
                 throw new InvalidOperationException("ResolveRunContext must return a run context with a session and an agent.");
-            cls = _o.ClassifyTool?.Invoke(name) ?? new ToolClass();
-            definition = context.MatchedPrimitive is McpServerTool tool ? DefinitionBytes(tool.ProtocolTool) : null;
+            cls = _o.ClassifyTool is null ? new ToolClass()
+                : _o.ClassifyTool(name) ?? throw new InvalidOperationException("ClassifyTool must return a ToolClass.");
+            definition = matched is null ? null : DefinitionBytes(matched.ProtocolTool);
+            // The tool runs with the value of the sealed bytes, not with another reading of the request (§5 step 5).
+            context.Params.Arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(arguments)!;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e) { return Failed("context", e); } // who is calling, or what is called, is not known: fail closed (§5 step 1)
 
         await SweepAsync().ConfigureAwait(false);
-        var session = Enter(run.Session);
+        var owner = (run.Tenant, run.Client, run.Agent.AgentId, run.User);
+        Session session;
+        lock (_sessions)
+        {
+            if (_closed) return Refuse("unavailable"); // the guard is shut down
+            var now = _o.TimeProvider.GetTimestamp();
+            if (!_sessions.TryGetValue(run.Session, out session!)) _sessions[run.Session] = session = new Session(owner, now);
+            else if (session.Owner != owner) // a run is under one mandate: never another tenant's, client's or user's calls
+                return Failed("context", new InvalidOperationException("The session was opened for another tenant, client, agent or user."));
+            session.Last = now;
+            session.Active++;
+        }
         try
         {
-            AgentControlSet? controlSet = null;
-            if (session.Run is null)
-            {
-                try { controlSet = await _o.ControlSets(run, ct).ConfigureAwait(false) ?? FallbackControlSets[_o.OnMissing]; }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception e) { return Failed("control_set", e); } // the mandate is not known: no run, and the tool does not run
-            }
-            var (call, refusal) = await DecideAsync(session, run, controlSet, name, arguments, cls, definition).ConfigureAwait(false);
+            var (call, refusal) = await DecideAsync(session, run, name, arguments, cls, definition, ct).ConfigureAwait(false);
             if (call is null) return refusal!;
+            var sessionRun = session.Run;
+            if (session.Ended || sessionRun is null || sessionRun.IsBroken) return Refuse("unavailable"); // what happened while this call waited
+            if (sessionRun.IsHalted) return Refuse("halted", runHalted: true);
             CallToolResult result;
             try { result = await next(context, ct).ConfigureAwait(false); }
-            catch (McpProtocolException error) // a protocol error is the call's result (Gateway v1 §6.3); anything else seals none
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } // the request is gone: nobody to answer
+            catch (McpProtocolException error) // the tool's own answer (§4): its code and message are sealed, and it is passed on
             {
-                var wrapped = new JsonObject { ["error"] = new JsonObject { ["code"] = (int)error.ErrorCode, ["message"] = error.Message } };
-                if (await SealAsync(session, call, Jcs(wrapped)).ConfigureAwait(false) is { } refused) return refused;
+                var answer = new JsonObject { ["error"] = new JsonObject { ["code"] = (int)error.ErrorCode, ["message"] = error.Message } };
+                if (await SealAsync(session, call, () => Jcs(answer)).ConfigureAwait(false) is { } refused) return refused;
                 throw;
             }
-            var bytes = Jcs(new JsonObject { ["result"] = JsonSerializer.SerializeToNode(result, McpJsonUtilities.DefaultOptions) });
-            return await SealAsync(session, call, bytes).ConfigureAwait(false) ?? result;
+            catch (Exception error) { return Failed("tool", error); } // no answer of the tool's to seal, so none is relayed
+            return await SealAsync(session, call, () =>
+            {
+                if (result.Meta?.ContainsKey(RefusalMeta) == true) // a tool does not speak as the guard (§6)
+                    throw new InvalidOperationException($"The tool's result carries _meta['{RefusalMeta}'].");
+                var written = JsonSerializer.SerializeToElement(result, McpJsonUtilities.DefaultOptions);
+                RequireExactNumbers(written);
+                return Jcs(new JsonObject { ["result"] = JsonNode.Parse(written.GetRawText()) });
+            }).ConfigureAwait(false) ?? result;
         }
         finally
         {
@@ -226,28 +276,22 @@ public sealed class SigillMcpGuard : IAsyncDisposable
 
     // ── per session ─────────────────────────────────────────────────────────
 
-    private Session Enter(string key)
-    {
-        lock (_sessions)
-        {
-            var now = _o.TimeProvider.GetTimestamp();
-            if (!_sessions.TryGetValue(key, out var state)) _sessions[key] = state = new Session(now);
-            state.Last = now;
-            state.Active++;
-            return state;
-        }
-    }
-
     private async Task SweepAsync()
     {
+        // shortcut: idle runs are closed inside whichever request notices them, one after another; move this to a
+        // timer of the host's when closing them delays callers.
         List<KeyValuePair<string, Session>> idle;
         lock (_sessions)
         {
             var now = _o.TimeProvider.GetTimestamp();
             idle = _sessions.Where(s => s.Value.Active == 0 && _o.TimeProvider.GetElapsedTime(s.Value.Last, now) >= _o.IdleTime).ToList();
-            foreach (var (key, _) in idle) _sessions.Remove(key);
+            foreach (var (key, state) in idle)
+            {
+                state.Ended = true;
+                _sessions.Remove(key);
+            }
         }
-        foreach (var (key, state) in idle) await FinishAsync(key, state, "completed").ConfigureAwait(false);
+        foreach (var (key, state) in idle) await FinishAsync(key, state, "completed").ConfigureAwait(false); // no request's cancellation reaches this
     }
 
     private async Task<AgentRunBundle?> FinishAsync(string key, Session state, string disposition)
@@ -260,7 +304,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
             try { bundle = await run.FinishAsync(disposition).ConfigureAwait(false); } // a halted run is closed already: this only completes its delivery
             catch (Exception e) // a run that cannot be closed stays open; its evidence is what was sealed
             {
-                Failed("run_end", e);
+                Notify("run_end", e);
                 bundle = run.ToBundle();
             }
         }
@@ -272,15 +316,25 @@ public sealed class SigillMcpGuard : IAsyncDisposable
 
     /// <summary>§5 steps 2–4 under the session's lock: the sealed call when it is allowed, else the refusal. The request's
     /// cancellation does not reach the recorder: a seal that was started is finished, so a cancelled call never stops the chain.</summary>
-    private async Task<(ToolCall? Call, CallToolResult? Refusal)> DecideAsync(Session state, McpRunContext ctx, AgentControlSet? controlSet,
-        string name, byte[] arguments, ToolClass cls, byte[]? definition)
+    private async Task<(ToolCall? Call, CallToolResult? Refusal)> DecideAsync(Session state, McpRunContext ctx,
+        string name, byte[] arguments, ToolClass cls, byte[]? definition, CancellationToken ct)
     {
         await state.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (state.Ended) return (null, Refuse("unavailable")); // the session ended while this call waited: nothing starts on it
             if (state.Run is null)
             {
-                if (controlSet is null) return (null, Refuse("unavailable")); // another call of this session started, and lost, the run meanwhile
+                AgentControlSet controlSet;
+                try
+                {
+                    controlSet = await _o.ControlSets(ctx, ct).ConfigureAwait(false) ?? FallbackControlSets[_o.OnMissing]; // once per run (§8)
+                    if (!IsControlSetV2(controlSet)) // any other document starts a run that nothing guards
+                        throw new InvalidOperationException("ControlSets must return a Control Set v2 (AgentPolicy.ControlSetFromDocument) or null.");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception e) { return (null, Failed("control_set", e)); } // the mandate is not known: no run, and the tool does not run
+                if (state.Ended) return (null, Refuse("unavailable")); // ended while the mandate was looked up
                 try
                 {
                     state.Run = await AgentRun.StartAsync(_o.Client, ctx.Agent, new AgentRunOptions
@@ -294,6 +348,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
                 catch (StartRefusedException refused)
                 {
                     state.Run = refused.Run;
+                    if (refused.Reason == "unavailable") Notify("start", refused);
                     var rules = (refused.Run.Artifacts.LastOrDefault(a => a.StepType == "authorization")?.Envelope["step"]?["rules"] as JsonArray)?
                         .Select(r => r!.GetValue<string>()).ToList();
                     return (null, Refuse(refused.Reason, rules, runHalted: true));
@@ -308,20 +363,25 @@ public sealed class SigillMcpGuard : IAsyncDisposable
                 return (await run.BeginToolCallAsync(name, arguments, cls.Operation, cls.Consequential,
                     definition: run.SchemaVersion == "4" ? definition : null).ConfigureAwait(false), null); // a tool-definition object needs a v4 run
             }
-            catch (PolicyDeniedException denied) { return (null, Refuse(denied.Reason, denied.Rules, denied.Halted)); }
+            catch (PolicyDeniedException denied)
+            {
+                if (denied.Reason == "unavailable") Notify("tool_call", denied);
+                return (null, Refuse(denied.Reason, denied.Rules, denied.Halted));
+            }
             catch (RunHaltedException) { return (null, Refuse("halted", runHalted: true)); }
             catch (Exception e) { return (null, Failed("tool_call", e)); } // not sealed, so not run; a sealing failure also stops the chain (§7.2)
         }
         finally { state.Gate.Release(); }
     }
 
-    /// <summary>§5 step 6: null when the result is sealed, else the refusal that replaces it.</summary>
-    private async Task<CallToolResult?> SealAsync(Session state, ToolCall call, byte[] result)
+    /// <summary>§5 step 6: null when the result is sealed, else the refusal that replaces it. A result that cannot be
+    /// written as bytes cannot be sealed either.</summary>
+    private async Task<CallToolResult?> SealAsync(Session state, ToolCall call, Func<byte[]> bytes)
     {
         await state.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await call.CompleteAsync(result, "application/json").ConfigureAwait(false);
+            await call.CompleteAsync(bytes(), "application/json").ConfigureAwait(false);
             return null;
         }
         catch (RunHaltedException) { return Refuse("halted", runHalted: true); }
@@ -332,6 +392,33 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     // ── bytes and refusals ──────────────────────────────────────────────────
 
     private static byte[] Jcs(JsonObject o) => EnvelopeHashing.Canonicalize(o);
+
+    private static bool IsControlSetV2(AgentControlSet controlSet)
+    {
+        if (controlSet.ContentType != AgentPolicy.ControlSetContentType) return false;
+        try { return JsonNode.Parse(controlSet.Content) is JsonObject o && o["schemaVersion"] is JsonValue v && v.TryGetValue<string>(out var version) && version == "2"; }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>An integer no IEEE 754 double holds exactly has no canonical form the other SDKs agree on (§4): refused.</summary>
+    private static void RequireExactNumbers(JsonElement e)
+    {
+        switch (e.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var p in e.EnumerateObject()) RequireExactNumbers(p.Value);
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in e.EnumerateArray()) RequireExactNumbers(item);
+                break;
+            case JsonValueKind.Number:
+                var raw = e.GetRawText();
+                if (raw.AsSpan(raw[0] == '-' ? 1 : 0).IndexOfAnyExceptInRange('0', '9') < 0
+                    && (BigInteger.Parse(raw) is var exact) && (!double.IsFinite((double)exact) || new BigInteger((double)exact) != exact))
+                    throw new ArgumentException("An integer is not exactly representable as a double.");
+                break;
+        }
+    }
 
     private static byte[] DefinitionBytes(Tool tool) => Jcs(JsonSerializer.SerializeToNode(tool, McpJsonUtilities.DefaultOptions)!.AsObject());
 

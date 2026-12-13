@@ -35,8 +35,9 @@ public partial class AgentRunTests
         text.Should().Contain("post_voucher(bakery): ok — voucher 4471 posted for bakery")
             .And.Contain("send_invoice(plumber): REFUSED — Sigill guard refused this tool call (rule). Denied by policy rule read-only.")
             .And.Contain("read_ledger(florist): REFUSED — Sigill guard refused this tool call (rule). Denied by policy rule no-mandate.")
-            .And.Contain("under plumber-mandate").And.Contain("under sigill-no-mandate:");
-        string.Concat(sealer.Requests.Select(r => r.ToJsonString())).Should().NotContain("1250.00").And.NotContain("accountant-7").And.NotContain("vouchers this month");
+            .And.Contain("under mandate-read-only:").And.Contain("under mandate-full:").And.Contain("under sigill-no-mandate:");
+        string.Concat(sealer.Requests.Select(r => r.ToJsonString())).Should().NotContain("1250.00").And.NotContain("accountant-7").And.NotContain("vouchers this month")
+            .And.NotContain("bakery").And.NotContain("plumber").And.NotContain("florist").And.NotContain("acme"); // no client leaves the process
     }
 
     [Theory]

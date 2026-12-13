@@ -35,8 +35,9 @@ public static class McpLedgerServer
     };
 
     /// <summary>What a client has let agents do, as a control set. The host owns these: here they are built on the
-    /// spot, a real platform stores the document each client approved.</summary>
-    public static byte[] Mandate(string client, bool mayWrite)
+    /// spot, a real platform stores the document each client approved. The control set's id is sealed and sent: it
+    /// names the kind of mandate, never the client.</summary>
+    public static byte[] Mandate(bool mayWrite)
     {
         static JsonObject Forbid(string id, JsonObject resource) => new()
         {
@@ -56,7 +57,7 @@ public static class McpLedgerServer
         if (!mayWrite) policies["read-only"] = Forbid("read-only", new JsonObject { ["op"] = "in", ["entity"] = new JsonObject { ["type"] = "ToolGroup", ["id"] = "writes" } });
         return Encoding.UTF8.GetBytes(new JsonObject
         {
-            ["schemaVersion"] = "2", ["id"] = client + "-mandate", ["version"] = "1", ["controls"] = new JsonArray(),
+            ["schemaVersion"] = "2", ["id"] = mayWrite ? "mandate-full" : "mandate-read-only", ["version"] = "1", ["controls"] = new JsonArray(),
             ["cedar"] = new JsonObject
             {
                 ["policies"] = new JsonObject { ["staticPolicies"] = policies },
@@ -73,14 +74,15 @@ public static class McpLedgerServer
     public static (McpServerOptions Options, SigillMcpGuard Guard) Build(ISigillAiEvidenceClient client, Guid certificateId, IPolicyEngine engine,
         IDictionary<string, AgentRunBundle> bundles)
     {
-        var mandates = new Dictionary<string, byte[]> { ["bakery"] = Mandate("bakery", mayWrite: true), ["plumber"] = Mandate("plumber", mayWrite: false) };
+        var mandates = new Dictionary<string, byte[]> { ["bakery"] = Mandate(mayWrite: true), ["plumber"] = Mandate(mayWrite: false) };
         var controlSets = new CachedControlSets((run, _) =>
             new(mandates.TryGetValue(run.Client ?? "", out var document) ? AgentPolicy.ControlSetFromDocument(document) : null)); // null: no mandate
         var guard = new SigillMcpGuard(new SigillMcpGuardOptions
         {
             Client = client, CertificateId = certificateId, Engine = engine,
             // The host's own knowledge of the call. This example reads the client from the tool's arguments; a real
-            // platform takes the tenant, the user and the session from the authenticated request (context.User).
+            // platform takes the tenant, the user and the session from the authenticated request (context.User),
+            // never from what the caller sends.
             ResolveRunContext = (context, _) =>
             {
                 var company = context.Params?.Arguments is { } a && a.TryGetValue("client", out var c) ? c.GetString() ?? "" : "";
@@ -100,7 +102,7 @@ public static class McpLedgerServer
             new McpServerToolCreateOptions { Name = "post_voucher", Description = "Post a voucher to a client's ledger." }));
         options.ToolCollection.Add(McpServerTool.Create((string client, int invoice, string amount) => $"invoice {invoice} sent for {client}",
             new McpServerToolCreateOptions { Name = "send_invoice", Description = "Send an invoice on a client's behalf." }));
-        options.Filters.Request.CallToolFilters.Add(guard.Filter); // the one registration
+        options.Filters.Request.CallToolFilters.Add(guard.Filter); // the one registration; last, so nothing comes between it and the tools
         return (options, guard);
     }
 
@@ -128,7 +130,7 @@ public static class McpLedgerServer
                 output.WriteLine($"{tool}({arguments["client"]}): {(result.IsError == true ? "REFUSED" : "ok")} — {((TextContentBlock)result.Content[0]).Text}");
             }
         }
-        foreach (var company in new[] { "bakery", "plumber", "florist" }) await guard.EndSessionAsync("demo:" + company); // a quiet session ends by itself
+        await guard.DisposeAsync(); // the server shuts down: every open run is ended (a quiet session ends by itself, completed)
         stop.Cancel();
         var results = new List<AgentRunVerificationResult>();
         foreach (var bundle in bundles.Values)
@@ -138,7 +140,6 @@ public static class McpLedgerServer
                 + string.Join(" ", bundle.Artifacts.Select(a => a.StepType)) + $" — verdict {result.Verdict}, enforcement {result.Checks["enforcement"]}");
             results.Add(result);
         }
-        await guard.DisposeAsync();
         return results;
     }
 }

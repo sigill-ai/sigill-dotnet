@@ -1010,30 +1010,41 @@ var guard = new SigillMcpGuard(new SigillMcpGuardOptions
 
 builder.Services.AddMcpServer()
     .WithTools<LedgerTools>()                                 // no Sigill code in the tools
-    .WithRequestFilters(filters => filters.AddCallToolFilter(guard.Filter));
+    .WithRequestFilters(filters => filters.AddCallToolFilter(guard.Filter));   // last: nothing between it and the tools
 ```
 
 - **One run per session.** `McpRunContext.Session` is your key for an agent session; its first tool call starts a run
-  under that client's control set, so the evidence states which mandate applied. A session that is quiet for `IdleTime`
-  (30 minutes) ends as `completed`; `EndSessionAsync(key)` ends it now, and disposing the guard at shutdown ends every
-  open run as `aborted`. A run lives in one process: route a session to one instance.
+  under that client's control set, so the evidence states which mandate applied. A session belongs to the tenant,
+  client, agent and user that opened it: the same key with another of these is refused. A session that is quiet for
+  `IdleTime` (30 minutes) ends as `completed`; `EndSessionAsync(key)` ends it now, and disposing the guard at shutdown
+  ends every open run as `aborted` and refuses every later call. Ending does not wait for calls in flight — a call that
+  is still running then gets no result — so end a session when it is quiet. A run lives in one process: route a session
+  to one instance.
+- **The control set** your resolver returns must be a Control Set v2 (`AgentPolicy.ControlSetFromDocument`), or null
+  when there is none. Anything else refuses the call: a run under another kind of document would be recorded but not
+  guarded. Its `id` and `version` are sealed and sent, so name the kind of mandate in them, never the client.
 - **Refusals** are tool results the model can read — `IsError`, a sentence naming the reason and the rule ids, and
-  `_meta["ai.sigill/refusal"]` — the same as the gateway's.
+  `_meta["ai.sigill/refusal"]` — the same as the gateway's. A tool's own result that carries that key is withheld.
 - **Fail closed.** When the caller, the mandate or the sealing is not available, the call is refused (`unavailable`)
   and the tool does not run; a result that cannot be sealed is not returned. `OnError` tells you why; the caller is
   told nothing more.
+- **What the tool runs with is what was sealed.** The tool gets the canonical form of the arguments (`0.10` arrives as
+  `0.1`); arguments with an integer no double holds exactly are refused.
+- **A tool that fails.** A protocol error (`McpProtocolException`) is the tool's answer: its code and message are
+  sealed and it is passed on. Any other exception has no answer to seal, so the caller gets `unavailable` instead of
+  the library's error text, and `OnError` gets the exception.
 - **No mandate** is recorded too: the run starts under a fixed fallback control set (`sigill-no-mandate`), and with
   `OnMissing = "deny"` every call is refused by rule `no-mandate`.
 - **Tool definitions.** The tool's `tools/list` entry is sealed with each call as a digest, and a control set can pin
   it (`SigillMcpGuard.PinEntities`, `DefinitionSha256`): a tool whose description or schema changed is then refused
   (`tool_changed`) until the control set carries the new digest.
-- **What leaves the process**: digests, tool names, times, decisions and rule ids. Arguments, results, tool
-  definitions, and the tenant, client and user of the run context never do, in any form. Tool names are sent as they
-  are: do not put business data in them.
+- **What leaves the process**: digests, tool names, times, decisions and rule ids, the agent's id and the control
+  set's id. Arguments, results, tool definitions, and the session, tenant, client and user of the run context never
+  do, in any form. Tool names are sent as they are: do not put business data in them.
 
 Not in this version: recording human approvals (a rule that needs a bound approval refuses the call), and runs that
-outlive a process. A tool that throws anything but a protocol error has no result sealed: the library answers for it
-after the filter. Tested against `ModelContextProtocol` 2.4.1.
+outlive a process. Only the tool's name and arguments are sealed and decided; other members of the request reach the
+tool as they are. Tested against `ModelContextProtocol` 2.4.1.
 
 `dotnet run --project examples/Sigill.Sdk.Examples -- mcp-server` runs a server like this in process
 ([`McpLedgerServer.cs`](examples/Sigill.Sdk.Examples/McpLedgerServer.cs)): an accounting firm, two clients with different
