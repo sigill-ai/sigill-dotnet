@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Enforcement examples: three scripted agents under control-set.json. Not packed. -->
+  <!-- Enforcement examples: three scripted agents under control-set.json, and an MCP server with the guard inside. Not packed. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Sigill.Sdk\Sigill.Sdk.csproj" />
     <ProjectReference Include="..\..\src\Sigill.Sdk.Policy\Sigill.Sdk.Policy.csproj" />
+    <ProjectReference Include="..\..\src\Sigill.Sdk.McpServer\Sigill.Sdk.McpServer.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -23,6 +23,23 @@ public partial class AgentRunTests
         AgentPolicy.Enforcement(EnforcementScenarios.ControlSet()).Mode.Should().Be("enforce");
     }
 
+    [Fact]
+    public async Task McpServerExample_RunsAgainstTheStubSigner_AndVerifies()
+    {
+        var sealer = new StubSealer { GenTime = () => DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) };
+        using var client = Client(sealer);
+        var output = new StringWriter();
+        var results = await McpLedgerServer.RunAsync(client, Cert, TestEngine.Shared, StubVerify, output);
+        var text = output.ToString();
+        results.Should().HaveCount(3).And.OnlyContain(r => r.Verdict == "run_finalized" && r.Checks["enforcement"] == "ok", text);
+        text.Should().Contain("post_voucher(bakery): ok — voucher 4471 posted for bakery")
+            .And.Contain("send_invoice(plumber): REFUSED — Sigill guard refused this tool call (rule). Denied by policy rule read-only.")
+            .And.Contain("read_ledger(florist): REFUSED — Sigill guard refused this tool call (rule). Denied by policy rule no-mandate.")
+            .And.Contain("under mandate-read-only:").And.Contain("under mandate-full:").And.Contain("under sigill-no-mandate:");
+        string.Concat(sealer.Requests.Select(r => r.ToJsonString())).Should().NotContain("1250.00").And.NotContain("accountant-7").And.NotContain("vouchers this month")
+            .And.NotContain("bakery").And.NotContain("plumber").And.NotContain("florist").And.NotContain("acme"); // no client leaves the process
+    }
+
     [Theory]
     [InlineData("loop", 1, "run halted")]
     [InlineData("graph", 2, "branch research: done")]
