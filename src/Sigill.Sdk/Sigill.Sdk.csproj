@@ -44,6 +44,7 @@
   <ItemGroup>
     <!-- Test project needs access to internal types like JsonCanonicalizer for unit tests. -->
     <InternalsVisibleTo Include="Sigill.Sdk.Tests" />
+    <InternalsVisibleTo Include="Sigill.Sdk.VerifyRun" />
   </ItemGroup>
 
 </Project>

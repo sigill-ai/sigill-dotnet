@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
+    <!-- A .NET tool runs on the newest runtime installed when its own is missing. -->
+    <RollForward>Major</RollForward>
+    <RootNamespace>Sigill.Sdk.VerifyRun</RootNamespace>
+    <AssemblyName>Sigill.Sdk.VerifyRun</AssemblyName>
+    <PackageId>Sigill.Sdk.VerifyRun</PackageId>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sigill-verify-run</ToolCommandName>
+    <Title>Sigill run verifier</Title>
+    <Description>sigill-verify-run: verify a Sigill agent run bundle on your own machine, against your own trust anchors. No network access and no account: signatures, the chain of events, RFC 3161 timestamps, signer certificates, and supplied content against its sealed digests.</Description>
+    <PackageTags>ai;agents;evidence;audit;verification;jades;rfc3161;sigill</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Sigill.Sdk/Sigill.Sdk.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sigill.Sdk.Tests" />
+  </ItemGroup>
+
+</Project>
