@@ -1,7 +1,6 @@
 // Licensed to Sigill under the Apache License, Version 2.0.
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -119,6 +118,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
         public readonly (string?, string?, string, string?) Owner = owner; // of the call that opened it: the run is theirs alone
         public readonly SemaphoreSlim Gate = new(1, 1);
         public AgentRun? Run;
+        public Task<AgentControlSet>? Mandate; // the one lookup of the run's control set, shared by the calls that wait for it
         public long Last = now;
         public int Active; // calls in flight: a session whose tool is still running is not idle
         public volatile bool Ended; // taken out of the table (ended, idle or shut down): nothing more starts on it
@@ -188,7 +188,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
 
     // ── the filter ──────────────────────────────────────────────────────────
 
-    private static readonly Regex ToolName = new("^[A-Za-z0-9_.-]{1,128}$", RegexOptions.CultureInvariant); // Gateway v1 §4.3
+    private static readonly Regex ToolName = new(@"\A[A-Za-z0-9_.-]{1,128}\z", RegexOptions.CultureInvariant); // Gateway v1 §4.3
 
     private async ValueTask<CallToolResult> CallAsync(RequestContext<CallToolRequestParams> context,
         McpRequestHandler<CallToolRequestParams, CallToolResult> next, CancellationToken ct)
@@ -209,7 +209,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
             var given = new JsonObject();
             foreach (var (key, value) in context.Params!.Arguments ?? new Dictionary<string, JsonElement>())
             {
-                RequireExactNumbers(value);
+                RequireBytes(value);
                 given[key] = JsonNode.Parse(value.GetRawText());
             }
             arguments = Jcs(given); // the bytes of Gateway v1 §6.2
@@ -260,7 +260,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
                 if (result.Meta?.ContainsKey(RefusalMeta) == true) // a tool does not speak as the guard (§6)
                     throw new InvalidOperationException($"The tool's result carries _meta['{RefusalMeta}'].");
                 var written = JsonSerializer.SerializeToElement(result, McpJsonUtilities.DefaultOptions);
-                RequireExactNumbers(written);
+                RequireBytes(written);
                 return Jcs(new JsonObject { ["result"] = JsonNode.Parse(written.GetRawText()) });
             }).ConfigureAwait(false) ?? result;
         }
@@ -319,22 +319,29 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     private async Task<(ToolCall? Call, CallToolResult? Refusal)> DecideAsync(Session state, McpRunContext ctx,
         string name, byte[] arguments, ToolClass cls, byte[]? definition, CancellationToken ct)
     {
+        // The control set is looked up once per run (§8), outside the session's gate: ending a session, a shutdown
+        // above all, does not wait for a host's resolver. The calls that arrive meanwhile share the one lookup.
+        AgentControlSet? controlSet = null;
+        if (state.Run is null && !state.Ended)
+        {
+            Task<AgentControlSet> mandate;
+            lock (state) mandate = state.Mandate ??= ResolveAsync(ctx);
+            try { controlSet = await mandate.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception e)
+            {
+                lock (state)
+                    if (state.Mandate == mandate) state.Mandate = null; // asked again by the next call
+                return (null, Failed("control_set", e)); // the mandate is not known: no run, and the tool does not run
+            }
+        }
         await state.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (state.Ended) return (null, Refuse("unavailable")); // the session ended while this call waited: nothing starts on it
             if (state.Run is null)
             {
-                AgentControlSet controlSet;
-                try
-                {
-                    controlSet = await _o.ControlSets(ctx, ct).ConfigureAwait(false) ?? FallbackControlSets[_o.OnMissing]; // once per run (§8)
-                    if (!IsControlSetV2(controlSet)) // any other document starts a run that nothing guards
-                        throw new InvalidOperationException("ControlSets must return a Control Set v2 (AgentPolicy.ControlSetFromDocument) or null.");
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception e) { return (null, Failed("control_set", e)); } // the mandate is not known: no run, and the tool does not run
-                if (state.Ended) return (null, Refuse("unavailable")); // ended while the mandate was looked up
+                if (controlSet is null) return (null, Refuse("unavailable")); // another call of this session started, and lost, the run meanwhile
                 try
                 {
                     state.Run = await AgentRun.StartAsync(_o.Client, ctx.Agent, new AgentRunOptions
@@ -374,6 +381,15 @@ public sealed class SigillMcpGuard : IAsyncDisposable
         finally { state.Gate.Release(); }
     }
 
+    /// <summary>The run's control set: what the host has, the fallback when it has none, and nothing else (§8). Not
+    /// cancelled with the call that happened to ask first.</summary>
+    private async Task<AgentControlSet> ResolveAsync(McpRunContext ctx)
+    {
+        var controlSet = await _o.ControlSets(ctx, CancellationToken.None).ConfigureAwait(false) ?? FallbackControlSets[_o.OnMissing];
+        return IsControlSetV2(controlSet) ? controlSet // any other document starts a run that nothing guards
+            : throw new InvalidOperationException("ControlSets must return a Control Set v2 (AgentPolicy.ControlSetFromDocument) or null.");
+    }
+
     /// <summary>§5 step 6: null when the result is sealed, else the refusal that replaces it. A result that cannot be
     /// written as bytes cannot be sealed either.</summary>
     private async Task<CallToolResult?> SealAsync(Session state, ToolCall call, Func<byte[]> bytes)
@@ -381,6 +397,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
         await state.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (state.Ended) return Refuse("unavailable"); // the session ended while the tool ran: its run is closed, or about to be (§7.3)
             await call.CompleteAsync(bytes(), "application/json").ConfigureAwait(false);
             return null;
         }
@@ -400,27 +417,31 @@ public sealed class SigillMcpGuard : IAsyncDisposable
         catch (JsonException) { return false; }
     }
 
-    /// <summary>An integer no IEEE 754 double holds exactly has no canonical form the other SDKs agree on (§4): refused.</summary>
-    private static void RequireExactNumbers(JsonElement e)
+    /// <summary>§4: a value has no bytes when it holds a number that is an integer beyond ±(2^53 − 1), however it is
+    /// written, or that is not finite (the rule of Control Set v2 §2) — so that every SDK seals the same bytes or none.</summary>
+    private static void RequireBytes(JsonElement e)
     {
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
-                foreach (var p in e.EnumerateObject()) RequireExactNumbers(p.Value);
+                foreach (var p in e.EnumerateObject()) RequireBytes(p.Value);
                 break;
             case JsonValueKind.Array:
-                foreach (var item in e.EnumerateArray()) RequireExactNumbers(item);
+                foreach (var item in e.EnumerateArray()) RequireBytes(item);
                 break;
             case JsonValueKind.Number:
-                var raw = e.GetRawText();
-                if (raw.AsSpan(raw[0] == '-' ? 1 : 0).IndexOfAnyExceptInRange('0', '9') < 0
-                    && (BigInteger.Parse(raw) is var exact) && (!double.IsFinite((double)exact) || new BigInteger((double)exact) != exact))
-                    throw new ArgumentException("An integer is not exactly representable as a double.");
+                if (!e.TryGetDouble(out var d) || !double.IsFinite(d) || (Math.Floor(d) == d && Math.Abs(d) > 9007199254740991d))
+                    throw new ArgumentException("A number is an integer beyond ±(2^53 − 1), or not finite: the value has no canonical bytes.");
                 break;
         }
     }
 
-    private static byte[] DefinitionBytes(Tool tool) => Jcs(JsonSerializer.SerializeToNode(tool, McpJsonUtilities.DefaultOptions)!.AsObject());
+    private static byte[] DefinitionBytes(Tool tool)
+    {
+        var written = JsonSerializer.SerializeToElement(tool, McpJsonUtilities.DefaultOptions);
+        RequireBytes(written);
+        return Jcs(JsonNode.Parse(written.GetRawText())!.AsObject());
+    }
 
     /// <summary>§6: the refusal of Gateway v1 §7, said by the guard.</summary>
     internal static CallToolResult Refuse(string reason, IReadOnlyList<string>? rules = null, bool runHalted = false)

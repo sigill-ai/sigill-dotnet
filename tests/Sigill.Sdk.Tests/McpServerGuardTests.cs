@@ -396,9 +396,11 @@ public partial class AgentRunTests
     {
         await using var host = await new LedgerHost().StartAsync();
         // a name outside the tool-name pattern, or a number with no canonical form: refused, nothing sealed
-        foreach (var name in new[] { "send invoice\nfor Kari", new string('x', 129) })
+        foreach (var name in new[] { "send invoice\nfor Kari", "read_ledger\n", new string('x', 129) })
             RefusalOf(await host.Call("bakery", name)).ToJsonString().Should().Be("""{"reason":"unavailable","runHalted":false}""");
-        RefusalOf(await host.Call("bakery", "read_ledger", extra: JsonDocument.Parse("9007199254740993").RootElement))["reason"]!.GetValue<string>().Should().Be("unavailable");
+        foreach (var number in new[] { "9007199254740993", "9007199254740992", "1000000000000000128", "1000000000000000128.0", "[1e300]" })
+            RefusalOf(await host.Call("bakery", "read_ledger", extra: JsonDocument.Parse(number).RootElement))["reason"]!.GetValue<string>()
+                .Should().Be("unavailable", number);
         host.Sealer.Requests.Should().BeEmpty();
         host.Ran.Should().BeEmpty();
 
@@ -463,19 +465,40 @@ public partial class AgentRunTests
     }
 
     [Fact]
-    public async Task McpGuard_RacingFirstCalls_AskForTheMandateOnce()
+    public async Task McpGuard_RacingFirstCalls_AskForTheMandateOnce_AndShutdownDoesNotWaitForIt()
     {
         var asked = 0;
         var mandate = Mandate("full-mandate", false);
+        TaskCompletionSource release = new(), entered = new();
         await using var host = await new LedgerHost(controlSets: async (_, _) =>
         {
             Interlocked.Increment(ref asked);
-            await Task.Delay(20);
+            entered.TrySetResult();
+            await release.Task;
             return AgentPolicy.ControlSetFromDocument(mandate);
         }).StartAsync();
-        var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(i => host.Call("bakery", "read_ledger", extra: i)));
-        results.Should().OnlyContain(r => r.IsError != true);
+        var calls = Enumerable.Range(0, 4).Select(i => host.Call("bakery", "read_ledger", extra: i)).ToList();
+        await entered.Task;
+        await Task.Delay(100); // all four are in, the first one inside the resolver, before it is let go
         asked.Should().Be(1);
+        release.SetResult();
+        (await Task.WhenAll(calls)).Should().OnlyContain(r => r.IsError != true);
+        asked.Should().Be(1);
+
+        TaskCompletionSource never = new(), waiting = new();
+        await using var stuck = await new LedgerHost(controlSets: async (_, _) =>
+        {
+            waiting.TrySetResult();
+            await never.Task;
+            return AgentPolicy.ControlSetFromDocument(mandate);
+        }).StartAsync();
+        var call = stuck.Call("bakery", "read_ledger");
+        await waiting.Task;
+        await stuck.Guard.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); // returns while the resolver is still out
+        never.SetResult();
+        RefusalOf(await call)["reason"]!.GetValue<string>().Should().Be("unavailable");
+        stuck.Ran.Should().BeEmpty();
+        stuck.Sealer.Requests.Should().BeEmpty();
     }
 
     [Fact]
