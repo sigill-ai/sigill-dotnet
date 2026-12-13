@@ -1029,7 +1029,8 @@ builder.Services.AddMcpServer()
   and the tool does not run; a result that cannot be sealed is not returned. `OnError` tells you why; the caller is
   told nothing more.
 - **What the tool runs with is what was sealed.** The tool gets the canonical form of the arguments (`0.10` arrives as
-  `0.1`); arguments with an integer no double holds exactly are refused.
+  `0.1`). Arguments and results with an integer beyond ±(2^53 − 1), however it is written (`9007199254740992`, `1e300`),
+  or a number that is not finite, are refused: every SDK seals the same bytes for a value, or none.
 - **A tool that fails.** A protocol error (`McpProtocolException`) is the tool's answer: its code and message are
   sealed and it is passed on. Any other exception has no answer to seal, so the caller gets `unavailable` instead of
   the library's error text, and `OnError` gets the exception.

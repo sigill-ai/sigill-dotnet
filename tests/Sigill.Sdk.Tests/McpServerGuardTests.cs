@@ -467,19 +467,23 @@ public partial class AgentRunTests
     [Fact]
     public async Task McpGuard_RacingFirstCalls_AskForTheMandateOnce_AndShutdownDoesNotWaitForIt()
     {
-        var asked = 0;
+        int asked = 0, arrived = 0;
         var mandate = Mandate("full-mandate", false);
-        TaskCompletionSource release = new(), entered = new();
+        TaskCompletionSource release = new();
         await using var host = await new LedgerHost(controlSets: async (_, _) =>
         {
             Interlocked.Increment(ref asked);
-            entered.TrySetResult();
             await release.Task;
             return AgentPolicy.ControlSetFromDocument(mandate);
+        }, resolve: (_, _) =>
+        {
+            Interlocked.Increment(ref arrived);
+            return new(new McpRunContext { Session = "s-bakery", Agent = Bookkeeper(), Tenant = "firm-1", Client = "bakery", User = "accountant-7" });
         }).StartAsync();
         var calls = Enumerable.Range(0, 4).Select(i => host.Call("bakery", "read_ledger", extra: i)).ToList();
-        await entered.Task;
-        await Task.Delay(100); // all four are in, the first one inside the resolver, before it is let go
+        for (var waited = 0; Volatile.Read(ref arrived) < 4 && waited < 500; waited++) await Task.Delay(10);
+        arrived.Should().Be(4); // all four are in the guard, the first one inside the resolver, before it is let go
+        await Task.Delay(50);
         asked.Should().Be(1);
         release.SetResult();
         (await Task.WhenAll(calls)).Should().OnlyContain(r => r.IsError != true);
