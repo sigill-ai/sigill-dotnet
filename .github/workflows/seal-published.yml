@@ -36,11 +36,13 @@ jobs:
             exit 1
           fi
           mkdir -p nuget.org
-          for id in Sigill.Sdk Sigill.Sdk.Policy Sigill.Sdk.McpGateway; do
-            # Sigill.Sdk.Policy is published from 0.14.0 on, the gateway tool from 0.17.0; an older release lacks them.
+          for id in Sigill.Sdk Sigill.Sdk.Policy Sigill.Sdk.McpGateway Sigill.Sdk.VerifyRun; do
+            # Sigill.Sdk.Policy is published from 0.14.0 on, the gateway tool from 0.17.0, the verify tool from 0.18.0;
+            # an older release lacks them.
             first=""
             [ "$id" = Sigill.Sdk.Policy ] && first=0.14.0
             [ "$id" = Sigill.Sdk.McpGateway ] && first=0.17.0
+            [ "$id" = Sigill.Sdk.VerifyRun ] && first=0.18.0
             if [ -n "$first" ] && [ "$(printf '%s\n' "$first" "$v" | sort -V | head -n1)" != "$first" ]; then
               echo "$id: not published for $v (first release $first)"; continue
             fi

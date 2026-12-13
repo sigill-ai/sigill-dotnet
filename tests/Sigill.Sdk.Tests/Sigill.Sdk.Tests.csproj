@@ -20,6 +20,7 @@
     <ProjectReference Include="..\..\src\Sigill.Sdk.Policy\Sigill.Sdk.Policy.csproj" />
     <ProjectReference Include="..\..\examples\Sigill.Sdk.Examples\Sigill.Sdk.Examples.csproj" />
     <ProjectReference Include="..\..\src\Sigill.Sdk.McpGateway\Sigill.Sdk.McpGateway.csproj" />
+    <ProjectReference Include="..\..\src\Sigill.Sdk.VerifyRun\Sigill.Sdk.VerifyRun.csproj" />
     <!-- The fake MCP server the gateway's end-to-end tests start as a child process (dotnet <its dll>). -->
     <ProjectReference Include="..\Sigill.Sdk.McpGateway.FakeServer\Sigill.Sdk.McpGateway.FakeServer.csproj" />
   </ItemGroup>
@@ -27,6 +28,9 @@
   <!-- Tests load the spec and test vectors at runtime via SpecRoot.GetPath() -->
   <ItemGroup>
     <Content Include="..\..\spec\**\*.json" Link="spec\%(RecursiveDir)%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\spec\test-vectors\**\*.pem" Link="spec\test-vectors\%(RecursiveDir)%(Filename)%(Extension)">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="..\..\spec\test-vectors\**\*.txt" Link="spec\test-vectors\%(RecursiveDir)%(Filename)%(Extension)">
