@@ -72,7 +72,7 @@ public partial class AgentRunTests
     {
         public StubSealer Sealer { get; } = new();
         public List<string> Ran { get; } = new();
-        public Dictionary<string, AgentRunBundle> Bundles { get; } = new();
+        public System.Collections.Concurrent.ConcurrentDictionary<string, AgentRunBundle> Bundles { get; } = new();
         // A control set's id is sealed: it names the kind of mandate, never the client (§9).
         public Dictionary<string, byte[]> Mandates { get; } = new() { ["bakery"] = Mandate("full-mandate", false), ["plumber"] = Mandate("read-only-mandate", true) };
         public List<(string Stage, string Error)> Errors { get; } = new();
@@ -80,6 +80,7 @@ public partial class AgentRunTests
         public McpClient Agent { get; private set; } = null!;
         public List<McpServerTool> Tools { get; }
         public Func<string, Task>? BeforeTool { get; set; }
+        public ManualResetEventSlim? RunEndGate { get; set; } // a slow end of a run
         private readonly CancellationTokenSource _stop = new();
         private McpServerHost? _server;
 
@@ -104,7 +105,7 @@ public partial class AgentRunTests
                 }),
                 ControlSets = controlSets ?? ((run, _) => new(Mandates.TryGetValue(run.Client!, out var doc) ? AgentPolicy.ControlSetFromDocument(doc) : null)),
                 ClassifyTool = classify ?? (name => new ToolClass(Writes.Contains(name) ? "write" : "read", Writes.Contains(name))),
-                OnRunEnd = (session, bundle) => Bundles[session] = bundle,
+                OnRunEnd = (session, bundle) => { RunEndGate?.Wait(5000); Bundles[session] = bundle; },
                 OnError = (stage, error) => { lock (Errors) Errors.Add((stage, error.GetType().Name)); },
             };
             Guard = new SigillMcpGuard(options);
@@ -169,6 +170,13 @@ public partial class AgentRunTests
         result.IsError.Should().BeTrue();
         result.Content.Should().ContainSingle();
         return result.Meta!["ai.sigill/refusal"]!.AsObject();
+    }
+
+    /// <summary>Idle sessions are ended off the request's path: wait for what that produces.</summary>
+    private static async Task Until(Func<bool> condition)
+    {
+        for (var i = 0; i < 1000 && !condition(); i++) await Task.Delay(5);
+        condition().Should().BeTrue("timed out");
     }
 
     private static string TextOf(CallToolResult result) => ((TextContentBlock)result.Content[0]).Text;
@@ -325,6 +333,7 @@ public partial class AgentRunTests
 
         time.Seconds = 601; // session b has been quiet for ten minutes; the next call of any session ends it
         await host.Call("plumber", "read_ledger", session: "c");
+        await Until(() => host.Bundles.ContainsKey("b"));
         var first = host.Bundles["b"];
         first.Artifacts[^1].Envelope["step"]!["runDisposition"]!.GetValue<string>().Should().Be("completed");
         await host.Call("bakery", "read_ledger", session: "b"); // and b starts a new run
@@ -332,6 +341,23 @@ public partial class AgentRunTests
         await host.Guard.DisposeAsync();
         host.Bundles["b"].CorrelationId.Should().NotBe(first.CorrelationId);
         foreach (var s in new[] { "b", "c" }) host.Bundles[s].Artifacts[^1].Envelope["step"]!["runDisposition"]!.GetValue<string>().Should().Be("aborted");
+    }
+
+    [Fact]
+    public async Task McpGuard_NoCallWaitsForAnotherSessionsRunToEnd()
+    {
+        var time = new FakeTime();
+        await using var host = await new LedgerHost(time: time).StartAsync();
+        foreach (var s in new[] { "idle-1", "idle-2", "idle-3" }) await host.Call("bakery", "read_ledger", session: s);
+        using var gate = new ManualResetEventSlim();
+        host.RunEndGate = gate;
+        time.Seconds = 700;
+        var live = await host.Call("plumber", "read_ledger", session: "live").WaitAsync(TimeSpan.FromSeconds(2)); // does not wait for them
+        live.IsError.Should().NotBe(true);
+        host.Bundles.Should().BeEmpty();
+        gate.Set();
+        await Until(() => host.Bundles.Count == 3);
+        host.Bundles.Keys.Should().BeEquivalentTo("idle-1", "idle-2", "idle-3");
     }
 
     [Fact]
@@ -398,7 +424,8 @@ public partial class AgentRunTests
         // a name outside the tool-name pattern, or a number with no canonical form: refused, nothing sealed
         foreach (var name in new[] { "send invoice\nfor Kari", "read_ledger\n", new string('x', 129) })
             RefusalOf(await host.Call("bakery", name)).ToJsonString().Should().Be("""{"reason":"unavailable","runHalted":false}""");
-        foreach (var number in new[] { "9007199254740993", "9007199254740992", "1000000000000000128", "1000000000000000128.0", "[1e300]" })
+        foreach (var number in new[] { "9007199254740993", "9007199254740992", "1000000000000000128", "1000000000000000128.0", "[1e300]",
+                     """{"amount":1,"amount":1000000}""" }) // a repeated member name: which one would the tool take?
             RefusalOf(await host.Call("bakery", "read_ledger", extra: JsonDocument.Parse(number).RootElement))["reason"]!.GetValue<string>()
                 .Should().Be("unavailable", number);
         host.Sealer.Requests.Should().BeEmpty();
@@ -434,8 +461,11 @@ public partial class AgentRunTests
     public async Task McpGuard_AControlSetThatWouldNotGuard_IsRefused()
     {
         var plumber = Mandate("read-only-mandate", true);
+        var silent = JsonNode.Parse(plumber)!.AsObject();
+        silent.Remove("enforcement"); // would only observe, without saying so
         foreach (var answer in new[]
         {
+            AgentPolicy.ControlSetFromDocument(Utf8(silent.ToJsonString())),
             new AgentControlSet { Id = "read-only-mandate", Version = "1", Content = plumber }, // the bytes, without the policy content type
             new AgentControlSet { Id = "legacy", Version = "1", Content = Utf8("""{"controls":[]}"""), ContentType = AgentPolicy.ControlSetContentType },
             new AgentControlSet { Id = "x", Version = "1", Content = Utf8("not json"), ContentType = AgentPolicy.ControlSetContentType },

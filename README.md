@@ -1020,9 +1020,9 @@ builder.Services.AddMcpServer()
   ends every open run as `aborted` and refuses every later call. Ending does not wait for calls in flight — a call that
   is still running then gets no result — so end a session when it is quiet. A run lives in one process: route a session
   to one instance.
-- **The control set** your resolver returns must be a Control Set v2 (`AgentPolicy.ControlSetFromDocument`), or null
-  when there is none. Anything else refuses the call: a run under another kind of document would be recorded but not
-  guarded. Its `id` and `version` are sealed and sent, so name the kind of mandate in them, never the client.
+- **The control set** your resolver returns must be a Control Set v2 (`AgentPolicy.ControlSetFromDocument`) with its
+  `enforcement` member, or null when there is none. Anything else refuses the call: a run under another kind of
+  document would be recorded but not guarded, and a control set that only observes says so (`"mode": "observe"`). Its `id` and `version` are sealed and sent, so name the kind of mandate in them, never the client.
 - **Refusals** are tool results the model can read — `IsError`, a sentence naming the reason and the rule ids, and
   `_meta["ai.sigill/refusal"]` — the same as the gateway's. A tool's own result that carries that key is withheld.
 - **Fail closed.** When the caller, the mandate or the sealing is not available, the call is refused (`unavailable`)

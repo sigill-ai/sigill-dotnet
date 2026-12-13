@@ -112,6 +112,7 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     private readonly Dictionary<string, Session> _sessions = new(StringComparer.Ordinal);
 
     private bool _closed;
+    private Task _sweeping = Task.CompletedTask; // the runs of idle sessions being ended, off every request's path
 
     private sealed class Session((string?, string?, string, string?) owner, long now)
     {
@@ -158,6 +159,9 @@ public sealed class SigillMcpGuard : IAsyncDisposable
             _sessions.Clear();
         }
         foreach (var (key, state) in open) await FinishAsync(key, state, "aborted").ConfigureAwait(false);
+        Task sweeping;
+        lock (_sessions) sweeping = _sweeping;
+        await sweeping.ConfigureAwait(false); // the idle runs that were being ended
         _ownEngine?.Dispose();
     }
 
@@ -225,19 +229,23 @@ public sealed class SigillMcpGuard : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e) { return Failed("context", e); } // who is calling, or what is called, is not known: fail closed (§5 step 1)
 
-        await SweepAsync().ConfigureAwait(false);
+        Sweep();
         var owner = (run.Tenant, run.Client, run.Agent.AgentId, run.User);
-        Session session;
+        Session? session;
+        var others = false;
         lock (_sessions)
         {
             if (_closed) return Refuse("unavailable"); // the guard is shut down
             var now = _o.TimeProvider.GetTimestamp();
-            if (!_sessions.TryGetValue(run.Session, out session!)) _sessions[run.Session] = session = new Session(owner, now);
-            else if (session.Owner != owner) // a run is under one mandate: never another tenant's, client's or user's calls
-                return Failed("context", new InvalidOperationException("The session was opened for another tenant, client, agent or user."));
-            session.Last = now;
-            session.Active++;
+            if (!_sessions.TryGetValue(run.Session, out session)) _sessions[run.Session] = session = new Session(owner, now);
+            if (session.Owner != owner) others = true; // a run is under one mandate: never another tenant's, client's or user's calls
+            else
+            {
+                session.Last = now;
+                session.Active++;
+            }
         }
+        if (others) return Failed("context", new InvalidOperationException("The session was opened for another tenant, client, agent or user."));
         try
         {
             var (call, refusal) = await DecideAsync(session, run, name, arguments, cls, definition, ct).ConfigureAwait(false);
@@ -276,22 +284,27 @@ public sealed class SigillMcpGuard : IAsyncDisposable
 
     // ── per session ─────────────────────────────────────────────────────────
 
-    private async Task SweepAsync()
+    /// <summary>Takes idle sessions out of the table. Their runs are ended in the background, one after another: no
+    /// request waits for another session's <c>run_end</c>, and none can cancel it.</summary>
+    private void Sweep()
     {
-        // shortcut: idle runs are closed inside whichever request notices them, one after another; move this to a
-        // timer of the host's when closing them delays callers.
-        List<KeyValuePair<string, Session>> idle;
         lock (_sessions)
         {
             var now = _o.TimeProvider.GetTimestamp();
-            idle = _sessions.Where(s => s.Value.Active == 0 && _o.TimeProvider.GetElapsedTime(s.Value.Last, now) >= _o.IdleTime).ToList();
+            var idle = _sessions.Where(s => s.Value.Active == 0 && _o.TimeProvider.GetElapsedTime(s.Value.Last, now) >= _o.IdleTime).ToList();
+            if (idle.Count == 0) return;
             foreach (var (key, state) in idle)
             {
                 state.Ended = true;
                 _sessions.Remove(key);
             }
+            var before = _sweeping;
+            _sweeping = Task.Run(async () =>
+            {
+                await before.ConfigureAwait(false);
+                foreach (var (key, state) in idle) await FinishAsync(key, state, "completed").ConfigureAwait(false); // never throws
+            });
         }
-        foreach (var (key, state) in idle) await FinishAsync(key, state, "completed").ConfigureAwait(false); // no request's cancellation reaches this
     }
 
     private async Task<AgentRunBundle?> FinishAsync(string key, Session state, string disposition)
@@ -386,8 +399,8 @@ public sealed class SigillMcpGuard : IAsyncDisposable
     private async Task<AgentControlSet> ResolveAsync(McpRunContext ctx)
     {
         var controlSet = await _o.ControlSets(ctx, CancellationToken.None).ConfigureAwait(false) ?? FallbackControlSets[_o.OnMissing];
-        return IsControlSetV2(controlSet) ? controlSet // any other document starts a run that nothing guards
-            : throw new InvalidOperationException("ControlSets must return a Control Set v2 (AgentPolicy.ControlSetFromDocument) or null.");
+        return SaysWhatTheGuardDoes(controlSet) ? controlSet // any other document starts a run that nothing guards
+            : throw new InvalidOperationException("ControlSets must return a Control Set v2 with its `enforcement` member (AgentPolicy.ControlSetFromDocument), or null.");
     }
 
     /// <summary>§5 step 6: null when the result is sealed, else the refusal that replaces it. A result that cannot be
@@ -410,21 +423,33 @@ public sealed class SigillMcpGuard : IAsyncDisposable
 
     private static byte[] Jcs(JsonObject o) => EnvelopeHashing.Canonicalize(o);
 
-    private static bool IsControlSetV2(AgentControlSet controlSet)
+    /// <summary>§8: a Control Set v2 that states its enforcement. Without the member the guard only observes — the host
+    /// says so (<c>"mode": "observe"</c>) or it is an omission, and an omission does not start a run.</summary>
+    private static bool SaysWhatTheGuardDoes(AgentControlSet controlSet)
     {
         if (controlSet.ContentType != AgentPolicy.ControlSetContentType) return false;
-        try { return JsonNode.Parse(controlSet.Content) is JsonObject o && o["schemaVersion"] is JsonValue v && v.TryGetValue<string>(out var version) && version == "2"; }
-        catch (JsonException) { return false; }
+        try
+        {
+            return JsonNode.Parse(controlSet.Content) is JsonObject o && o["schemaVersion"] is JsonValue v
+                && v.TryGetValue<string>(out var version) && version == "2" && o["enforcement"] is JsonObject;
+        }
+        catch (Exception e) when (e is JsonException or ArgumentException) { return false; } // not JSON, or a repeated member name
     }
 
     /// <summary>§4: a value has no bytes when it holds a number that is an integer beyond ±(2^53 − 1), however it is
-    /// written, or that is not finite (the rule of Control Set v2 §2) — so that every SDK seals the same bytes or none.</summary>
+    /// written, or that is not finite (the rule of Control Set v2 §2), or an object that repeats a member name — so
+    /// that every SDK seals the same bytes or none, and the tool is given what was sealed.</summary>
     private static void RequireBytes(JsonElement e)
     {
         switch (e.ValueKind)
         {
             case JsonValueKind.Object:
-                foreach (var p in e.EnumerateObject()) RequireBytes(p.Value);
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var p in e.EnumerateObject())
+                {
+                    if (!names.Add(p.Name)) throw new ArgumentException("An object repeats a member name: the value has no canonical bytes.");
+                    RequireBytes(p.Value);
+                }
                 break;
             case JsonValueKind.Array:
                 foreach (var item in e.EnumerateArray()) RequireBytes(item);
