@@ -103,7 +103,7 @@ public sealed record AgentRunTreeOptions
     /// <summary>The <c>signatureSha256</c> of the root's <c>run_end</c>.</summary>
     public string? ExpectedRootRunEndSignatureSha256 { get; init; }
 
-    /// <summary>The root's signer (<c>x5t#S256</c>).</summary>
+    /// <summary>The root's signer: <c>x5t#S256</c>, or <c>x5t#S256.mark</c> (common rules §3.1).</summary>
     public string? ExpectedRootSigner { get; init; }
 
     /// <summary>
@@ -338,7 +338,7 @@ public static class AgentRunTreeVerifier
             {
                 if (options.ExpectedRootCorrelationId is { } c && root.Correlation != c) problems.Add($"its correlationId is {root.Correlation}, not {c}");
                 if (options.ExpectedRootRunEndSignatureSha256 is { } h && root.RunEndSig != h) problems.Add("its run_end is not the expected one");
-                if (options.ExpectedRootSigner is { } sg && results[root].Signer != sg) problems.Add("it is not signed by the expected signer");
+                if (options.ExpectedRootSigner is { } sg && !AgentProfiles.IsExpectedSigner(new[] { sg }, results[root].Signer, results[root].OrganisationMark)) problems.Add("it is not signed by the expected signer");
             }
             if (problems.Count > 0) Find("unexpected_root", "The derived root does not match the expected root: " + string.Join("; ", problems) + ".");
         }
@@ -418,7 +418,7 @@ public static class AgentRunTreeVerifier
     private static string Affiliation(Summary s, AgentRunVerificationResult r, AgentRunTreeOptions o)
     {
         if (s.AgentId is null || o.ExpectedSigners?.TryGetValue(s.AgentId, out var expected) != true) return "unknown";
-        return r.Signer is not null && expected!.Contains(r.Signer) ? "confirmed" : "mismatch";
+        return AgentProfiles.IsExpectedSigner(expected!, r.Signer, r.OrganisationMark) ? "confirmed" : "mismatch";
     }
 
     private static AgentRunTreeVerificationResult Stopped(List<AgentRunTreeFinding> findings, List<Summary> sums, string? root = null) => new()

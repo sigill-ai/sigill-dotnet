@@ -57,7 +57,8 @@ public sealed record BlindObjectsVerdict
                 AgentProfiles.Str(c["notAfter"]) ?? "",
                 // The signature service's chain verdict (trusted_chain, platform, valid_untrusted_chain, …);
                 // older services only report isSelfSigned.
-                AgentProfiles.Str(c["trust"]) ?? (AgentProfiles.IsTrue(c["isSelfSigned"]) ? "self_signed" : "issuer_distinct"));
+                AgentProfiles.Str(c["trust"]) ?? (AgentProfiles.IsTrue(c["isSelfSigned"]) ? "self_signed" : "issuer_distinct"))
+            { Shared = AgentProfiles.IsTrue(c["shared"]) };
         return new BlindObjectsVerdict
         {
             SignatureValid = AgentProfiles.IsTrue(r["signatureValid"]),
@@ -87,7 +88,11 @@ public sealed record SignatureTimestampInfo(string? GenTime, string? TsaName, bo
 /// The signer certificate of one artifact. <c>Trust</c> is the signature
 /// service's chain verdict: trusted_chain | platform | valid_untrusted_chain | self_signed | …
 /// </summary>
-public sealed record SignerCertificateInfo(string Subject, string Issuer, string NotAfter, string Trust);
+public sealed record SignerCertificateInfo(string Subject, string Issuer, string NotAfter, string Trust)
+{
+    /// <summary>The service says that several organisations seal with this certificate (common rules §3.1).</summary>
+    public bool Shared { get; init; }
+}
 
 /// <summary>Per-object outcome within one artifact.</summary>
 public sealed record AgentObjectVerdict(
@@ -315,6 +320,12 @@ public sealed record AgentRunVerificationResult
 
     /// <summary>Deterministic fingerprint of everything the verdict depends on (§8.2); null when the evidence is not valid I-JSON.</summary>
     public required string? Fingerprint { get; init; }
+
+    /// <summary>
+    /// The organisation mark of the run (§3.1), or null: one organisation among those that share the certificate. To
+    /// accept only that organisation, expect the signer <c>Signer + "." + OrganisationMark</c>.
+    /// </summary>
+    public string? OrganisationMark { get; init; }
 
     /// <summary>The run's signer: <c>x5t#S256</c> of its signing certificate (§3).</summary>
     public string? Signer { get; init; }
@@ -1268,7 +1279,18 @@ public static class AgentRunVerifier
             .Select(s => AgentProfiles.SignerOf(s.Jws).Thumbprint).FirstOrDefault(t => t is not null)
             ?? (ctl is not null ? AgentProfiles.SignerOf(ctl.Jws).Thumbprint : null);
         bool chainOk = true, envOk = true, sigOk = true, tsOk = true, objOk = true, objWarn = false, laterBindsOk = true;
-        if (runSigner is not null && expectedSigners is not null && !expectedSigners.Contains(runSigner))
+        // §3.1: one organisation per run. Every mark must be the run's; a seal without one is only reported, unless a mark is pinned.
+        var marks = good.Concat(ctl is not null ? new[] { ctl } : Array.Empty<Signed>()).Select(s => AgentProfiles.OrganisationMarkOf(s.Jws)).ToList();
+        var runMark = (reference is not null ? AgentProfiles.OrganisationMarkOf(reference.Jws) : null) ?? marks.FirstOrDefault(m => m is not null);
+        var markPinned = runSigner is not null && expectedSigners is not null && !expectedSigners.Contains(runSigner)
+            && AgentProfiles.IsExpectedSigner(expectedSigners, runSigner, runMark);
+        string? MarkProblem(JsonObject jws)
+        {
+            var mark = AgentProfiles.OrganisationMarkOf(jws);
+            if (mark is null) return markPinned ? "carries no organisation mark, and a mark is expected" : null;
+            return mark == runMark ? null : "sealed for a different organisation than the run (organisation mark)";
+        }
+        if (runSigner is not null && expectedSigners is not null && !AgentProfiles.IsExpectedSigner(expectedSigners, runSigner, runMark))
         {
             sigOk = false;
             findings.Add($"The run's signer (x5t#S256 {runSigner}) is not among the expected signers.");
@@ -1323,6 +1345,7 @@ public static class AgentRunVerifier
                 sigOk = false;
                 findings.Add($"{label}: signed by a different certificate than the run (x5t#S256 {signer}).");
             }
+            if (MarkProblem(sa.Jws) is { } markProblem) { sigOk = false; findings.Add($"{label}: {markProblem}."); }
             if (ContentTypeProblem(sa.Jws, AgentProfiles.ExecutionEvidenceContentType) is { } ctyProblem)
             {
                 sigOk = false;
@@ -1432,6 +1455,7 @@ public static class AgentRunVerifier
                 sigOk = false;
                 findings.Add($"{label}: signed by a different certificate than the run (x5t#S256 {signer}).");
             }
+            if (MarkProblem(ctl.Jws) is { } markProblem) { sigOk = false; findings.Add($"{label}: {markProblem}."); }
             if (ContentTypeProblem(ctl.Jws, AgentProfiles.ControlArtifactContentType) is { } ctyProblem)
             {
                 sigOk = false;
@@ -1632,7 +1656,7 @@ public static class AgentRunVerifier
             var signatureValid = c.SignatureValid && c.EnvelopeCovered;
             var (signer, signerProblem) = AgentProfiles.SignerOf(sa.Jws);
             if (signerProblem is not null) { signatureValid = false; ef.Add($"{label}: {signerProblem}."); }
-            else if (expectedEvaluationSigners is not null && !expectedEvaluationSigners.Contains(signer!))
+            else if (expectedEvaluationSigners is not null && !AgentProfiles.IsExpectedSigner(expectedEvaluationSigners, signer, AgentProfiles.OrganisationMarkOf(sa.Jws)))
             {
                 signatureValid = false;
                 ef.Add($"{label}: its signer (x5t#S256 {signer}) is not among the expected evaluation signers.");
@@ -1732,6 +1756,11 @@ public static class AgentRunVerifier
             foreach (var trust in certificates.Select(c => c.Trust).Where(t => !TrustedChains.Contains(t)).Distinct())
                 warnings.Add($"The signing certificate does not chain to a trusted root (trust: {trust}) and no expected signers were given: the run is consistent, but the verdict does not establish who produced it.");
 
+        // §3.1: a shared certificate names its owner, not the organisation that used it.
+        var shared = !markPinned && (runMark is not null || certificates.Any(c => c.Shared));
+        if (shared && marks.Contains(null))
+            warnings.Add("Sealed with a certificate that several organisations share: this shows who owns the certificate, not which organisation made the run.");
+
         var verdict = checks.Values.Contains("bad") ? "run_invalid" : end is not null ? "run_finalized" : "run_open";
         // The reference form is reported, never judged (v2 §5.4): a note, not a warning, and no check state changes.
         var allSignatures = new[] { bundle.ControlArtifact }.Where(a => a is not null).Select(a => a!.Signature)
@@ -1740,6 +1769,8 @@ public static class AgentRunVerifier
         var notes = legacy > 0
             ? new List<string> { $"{legacy} of {allSignatures.Count} artifact(s): {EnvelopeReferences.LegacyDiagnostic}." }
             : new List<string>();
+        if (shared && !marks.Contains(null) && sigOk)
+            notes.Add("Sealed with a certificate that several organisations share. Every seal carries the same organisation mark, so one organisation made the whole run; the mark does not say which.");
         notes.AddRange(evaluationNotes);
         return new AgentRunVerificationResult
         {
@@ -1761,7 +1792,7 @@ public static class AgentRunVerifier
             Artifacts = verdicts,
             Evaluations = evaluations,
             Fingerprint = SafeFingerprint(bundle),
-            Signer = runSigner,
+            Signer = runSigner, OrganisationMark = runMark,
             ControlSealedBeforeRun = sealedBeforeRun,
             EventTimesPlausible = plausible,
             ModelCalls = good.Count(g => AgentProfiles.Str((g.Env["step"] as JsonObject)?["type"]) == "model_output"),
