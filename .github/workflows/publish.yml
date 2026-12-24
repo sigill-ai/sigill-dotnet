@@ -23,8 +23,8 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME is not a canonical version: vMAJOR.MINOR.PATCH, optionally -prerelease in lower case, no build metadata"
             exit 1
           fi
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: |
             8.0.x
@@ -43,12 +43,13 @@ jobs:
     name: Seal and publish to NuGet.org
     needs: test
     runs-on: ubuntu-latest
+    environment: nuget   # waits for an approval; only v* tags may use it
     permissions:
       id-token: write   # GitHub OIDC tokens: one exchanged for a short-lived Sigill token, one for the nuget.org key
       contents: write   # GitHub release + assets
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: |
             8.0.x
