@@ -169,12 +169,33 @@ public partial class AgentRunTests
         (await AgentRunVerifier.VerifyAsync(Run("105-organisation-mark.json"), Shared, mine)).Verdict.Should().Be("run_finalized");
         (await AgentRunVerifier.VerifyAsync(Run("105-organisation-mark.json"), Shared, new[] { $"{marked.Signer}.other" })).Checks["signatures"].Should().Be("bad");
         (await AgentRunVerifier.VerifyAsync(Run("107-organisation-mark-from-midway.json"), Shared, mine)).Findings.Should().Contain(f => f.Contains("a mark is expected"));
+        (await AgentRunVerifier.VerifyAsync(Run("107-organisation-mark-from-midway.json"), Shared, mine)).Warnings.Should().ContainSingle(w => w.Contains(says));
+
+        // One artifact for which the service says "shared" is enough, whichever it is.
+        var calls = 0;
+        Task<BlindObjectsVerdict> LastOnly(JsonObject sig, IReadOnlyDictionary<string, string> d, CancellationToken ct) => ++calls == 6 ? Shared(sig, d, ct) : StubVerify(sig, d, ct);
+        (await AgentRunVerifier.VerifyAsync(Run("01-finalized-digests-only.json"), LastOnly)).Warnings.Should().ContainSingle(w => w.Contains(says));
 
         // The same pin on a run tree's root: a root that is only partly marked does not meet it.
         async Task<IEnumerable<string>> Root(string file) => (await AgentRunTreeVerifier.VerifyAsync(new AgentRunTreeBundle(null, new[] { Run(file) }), Shared,
             new AgentRunTreeOptions { ExpectedRootSigner = mine[0] })).Findings.Select(f => f.Code);
         (await Root("105-organisation-mark.json")).Should().NotContain("unexpected_root");
         (await Root("107-organisation-mark-from-midway.json")).Should().Contain("unexpected_root");
+    }
+
+    [Theory]
+    [InlineData("""{"mediaType":"application/vnd.sigill.organisation-mark","encoding":"8bit","qVals":["m"]}""", "m")]
+    [InlineData("""{"mediaType":"application/vnd.sigill.organisation-mark","qVals":["m"]}""", null)]
+    [InlineData("""{"mediaType":"application/vnd.sigill.organisation-mark","encoding":"base64","qVals":["m"]}""", null)]
+    [InlineData("""{"mediaType":"application/vnd.sigill.organisation-mark","encoding":"8bit","qVals":["m","n"]}""", null)]
+    [InlineData("""{"mediaType":"application/vnd.sigill.organisation-mark","encoding":"8bit","qVals":[""]}""", null)]
+    [InlineData("""{"mediaType":"text/plain","encoding":"8bit","qVals":["m"]}""", null)]
+    public void AMalformedMark_IsNoMark(string claim, string? mark)
+    {
+        string Header(string claims) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"alg\":\"ES256\",\"srAts\":{\"claimed\":[" + claims + "]}}")).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        JsonObject Jws(string claims) => new() { ["signatures"] = new JsonArray(new JsonObject { ["protected"] = Header(claims), ["signature"] = "AA" }) };
+        AgentProfiles.OrganisationMarkOf(Jws(claim)).Should().Be(mark);
+        AgentProfiles.OrganisationMarkOf(Jws(claim + "," + claim)).Should().BeNull("two marks are no mark");
     }
 
     [Theory]

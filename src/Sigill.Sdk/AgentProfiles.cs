@@ -217,7 +217,7 @@ public static class AgentProfiles
         if (classical.Count != 1) return null;
         var marks = ((classical[0].Header?["srAts"] as JsonObject)?["claimed"] as JsonArray ?? new JsonArray())
             .OfType<JsonObject>().Where(c => Str(c["mediaType"]) == "application/vnd.sigill.organisation-mark").ToList();
-        return marks.Count == 1 && marks[0]["qVals"] is JsonArray { Count: 1 } q && Str(q[0]) is { Length: > 0 } mark ? mark : null;
+        return marks.Count == 1 && Str(marks[0]["encoding"]) == "8bit" && marks[0]["qVals"] is JsonArray { Count: 1 } q && Str(q[0]) is { Length: > 0 } mark ? mark : null;
     }
 
     /// <summary>An expected signer is a thumbprint, or <c>thumbprint.mark</c> for one organisation under a shared certificate (§3.1).</summary>

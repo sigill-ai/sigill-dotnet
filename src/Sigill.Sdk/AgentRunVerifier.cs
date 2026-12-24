@@ -1299,8 +1299,10 @@ public static class AgentRunVerifier
         int tsRequired = 0, tsPresent = 0, tsValid = 0;
         var anchorValid = false;
         var certificates = new List<SignerCertificateInfo>();
+        var sharedCertificate = false;
         void AddCertificate(SignerCertificateInfo? cert)
         {
+            sharedCertificate |= cert is { Shared: true };
             if (cert is not null && !certificates.Any(x => x.Subject == cert.Subject && x.Issuer == cert.Issuer)) certificates.Add(cert);
         }
         var verdicts = new List<AgentStepVerdict>();
@@ -1757,7 +1759,7 @@ public static class AgentRunVerifier
                 warnings.Add($"The signing certificate does not chain to a trusted root (trust: {trust}) and no expected signers were given: the run is consistent, but the verdict does not establish who produced it.");
 
         // §3.1: a shared certificate names its owner, not the organisation that used it.
-        var shared = !markPinned && (runMark is not null || certificates.Any(c => c.Shared));
+        var shared = runMark is not null || sharedCertificate;
         if (shared && marks.Contains(null))
             warnings.Add("Sealed with a certificate that several organisations share: this shows who owns the certificate, not which organisation made the run.");
 
