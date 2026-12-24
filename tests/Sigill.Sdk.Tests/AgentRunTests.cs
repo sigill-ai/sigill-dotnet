@@ -169,6 +169,12 @@ public partial class AgentRunTests
         (await AgentRunVerifier.VerifyAsync(Run("105-organisation-mark.json"), Shared, mine)).Verdict.Should().Be("run_finalized");
         (await AgentRunVerifier.VerifyAsync(Run("105-organisation-mark.json"), Shared, new[] { $"{marked.Signer}.other" })).Checks["signatures"].Should().Be("bad");
         (await AgentRunVerifier.VerifyAsync(Run("107-organisation-mark-from-midway.json"), Shared, mine)).Findings.Should().Contain(f => f.Contains("a mark is expected"));
+
+        // The same pin on a run tree's root: a root that is only partly marked does not meet it.
+        async Task<IEnumerable<string>> Root(string file) => (await AgentRunTreeVerifier.VerifyAsync(new AgentRunTreeBundle(null, new[] { Run(file) }), Shared,
+            new AgentRunTreeOptions { ExpectedRootSigner = mine[0] })).Findings.Select(f => f.Code);
+        (await Root("105-organisation-mark.json")).Should().NotContain("unexpected_root");
+        (await Root("107-organisation-mark-from-midway.json")).Should().Contain("unexpected_root");
     }
 
     [Theory]
@@ -217,7 +223,7 @@ public partial class AgentRunTests
         result.Warnings.Should().HaveCount(expected["warningCount"]!.GetValue<int>(), warnings);
         result.ControlSealedBeforeRun.Should().Be(expected["controlSealedBeforeRun"]?.GetValue<bool>());
         result.EventTimesPlausible.Should().Be(expected["eventTimesPlausible"]?.GetValue<bool>());
-        if (expected["organisationMark"] is { } mark) result.OrganisationMark.Should().Be(mark.GetValue<string>());
+        if (expected.AsObject().TryGetPropertyValue("organisationMark", out var mark)) result.OrganisationMark.Should().Be(mark?.GetValue<string>());
         if (expected["modelCalls"] is { } mc)   // Agent Model Calls v1 vectors pin the counts
             (result.ModelCalls, result.ModelCallsWithVendorRefs).Should().Be((mc.GetValue<int>(), expected["modelCallsWithVendorRefs"]!.GetValue<int>()));
 

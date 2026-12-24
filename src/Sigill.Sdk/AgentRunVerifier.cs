@@ -322,7 +322,7 @@ public sealed record AgentRunVerificationResult
     public required string? Fingerprint { get; init; }
 
     /// <summary>
-    /// The organisation mark of the run (§3.1), or null: one organisation among those that share the certificate. To
+    /// The organisation mark every artifact of the run carries (§3.1), or null: one organisation among those that share the certificate. To
     /// accept only that organisation, expect the signer <c>Signer + "." + OrganisationMark</c>.
     /// </summary>
     public string? OrganisationMark { get; init; }
@@ -1792,7 +1792,7 @@ public static class AgentRunVerifier
             Artifacts = verdicts,
             Evaluations = evaluations,
             Fingerprint = SafeFingerprint(bundle),
-            Signer = runSigner, OrganisationMark = runMark,
+            Signer = runSigner, OrganisationMark = marks.All(m => m == runMark) ? runMark : null,
             ControlSealedBeforeRun = sealedBeforeRun,
             EventTimesPlausible = plausible,
             ModelCalls = good.Count(g => AgentProfiles.Str((g.Env["step"] as JsonObject)?["type"]) == "model_output"),
