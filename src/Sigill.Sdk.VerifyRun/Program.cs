@@ -165,6 +165,7 @@ internal static class Program
             ["correlationId"] = result.CorrelationId,
             ["disposition"] = result.Disposition,
             ["signer"] = result.Signer,
+            ["organisationMark"] = result.OrganisationMark,
             ["fingerprint"] = result.Fingerprint,
             ["certificates"] = new JsonArray(result.Certificates.Select(c => (JsonNode)new JsonObject
             {
@@ -199,7 +200,7 @@ internal static class Program
             {
                 if (LocalVerifier.SignerCertificate(e) is not { } der) continue;
                 var thumb = Convert.ToBase64String(SHA256.HashData(der)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-                if (!pins.Contains(thumb) || found.ContainsKey(thumb)) continue;
+                if (!pins.Any(p => p.Split('.')[0] == thumb) || found.ContainsKey(thumb)) continue;
                 try { found[thumb] = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(der); }
                 catch (CryptographicException) { /* not a certificate: nothing to pin */ }
             }

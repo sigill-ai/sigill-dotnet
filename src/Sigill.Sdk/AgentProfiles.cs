@@ -206,6 +206,24 @@ public static class AgentProfiles
         return computed == thumb ? (thumb, null) : (null, "its x5t#S256 is not the SHA-256 of x5c[0]");
     }
 
+    /// <summary>
+    /// The organisation mark (§3.1): tells the organisations that seal with one shared certificate apart, without
+    /// saying who they are. Null when the classical signature carries none that can be read.
+    /// </summary>
+    public static string? OrganisationMarkOf(JsonObject signature)
+    {
+        if (signature is null) throw new ArgumentNullException(nameof(signature));
+        var classical = ClassicalEntries(signature);
+        if (classical.Count != 1) return null;
+        var marks = ((classical[0].Header?["srAts"] as JsonObject)?["claimed"] as JsonArray ?? new JsonArray())
+            .OfType<JsonObject>().Where(c => Str(c["mediaType"]) == "application/vnd.sigill.organisation-mark").ToList();
+        return marks.Count == 1 && Str(marks[0]["encoding"]) == "8bit" && marks[0]["qVals"] is JsonArray { Count: 1 } q && Str(q[0]) is { Length: > 0 } mark ? mark : null;
+    }
+
+    /// <summary>An expected signer is a thumbprint, or <c>thumbprint.mark</c> for one organisation under a shared certificate (§3.1).</summary>
+    internal static bool IsExpectedSigner(IEnumerable<string> expected, string? thumbprint, string? mark) =>
+        thumbprint is not null && expected.Any(e => e == thumbprint || (mark is not null && e == thumbprint + "." + mark));
+
     /// <summary>Every non-ML-DSA entry, with its protected header (null when unreadable — it still counts, §2).</summary>
     internal static List<(JsonObject Entry, JsonObject? Header)> ClassicalEntries(JsonObject signature)
     {
