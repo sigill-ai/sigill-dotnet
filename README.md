@@ -86,8 +86,8 @@ Your system should not go down because Sigill does.
   | `SigillUnreachableException` | no answer, or busy (`StatusCode` says which) | carry on, make the proof later |
   | `SigillKeyRefusedException` | the key is wrong, was disconnected, or may not do this | have an owner look under Connections |
 
-  Both are `SigillException`s. Before 0.21 the first of them came as an `HttpRequestException` or a
-  `TaskCanceledException` from most calls: change the `catch` when you upgrade.
+  Both are `SigillException`s. Before 0.21 most calls threw `HttpRequestException` or
+  `TaskCanceledException` instead, also for a wrong API key: change the `catch` when you upgrade.
 
 No proof is ever reported that was not made. If your work can go on without one, keep the hash or the envelope and
 make the proof later; the time it proves is then the later one:

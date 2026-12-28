@@ -34,6 +34,10 @@ internal sealed class SystemKey : IDisposable
     public const string Variable = "SIGILL_KEY";
     public const string Prefix = "sgk_";
 
+    /// <summary>Also when something was pasted along with it (a quote mark, the variable's name): that is told as not a whole key,
+    /// and never sent as if it were an API key. "eyJ" starts a login token, which may have those letters by chance.</summary>
+    public static bool Is(string text) => text.Contains(Prefix, StringComparison.Ordinal) && !text.StartsWith("eyJ", StringComparison.Ordinal);
+
     private readonly string _id;
     private readonly ECDsa _private;
 
@@ -41,7 +45,8 @@ internal sealed class SystemKey : IDisposable
     {
         try
         {
-            var raw = Convert.FromBase64String(text.Trim().Substring(Prefix.Length).Replace('-', '+').Replace('_', '/'));
+            if (!text.StartsWith(Prefix, StringComparison.Ordinal) || text.Length != 68) throw new FormatException();
+            var raw = Convert.FromBase64String(text.Substring(Prefix.Length).Replace('-', '+').Replace('_', '/'));
             var d = raw.Skip(16).ToArray();
             if (raw.Length != 48 || d.All(b => b == 0)) throw new FormatException();
             var hex = BitConverter.ToString(raw, 0, 16).Replace("-", "");
@@ -118,7 +123,7 @@ internal sealed class SigillConnection : IDisposable
         for (var renewed = false; ; renewed = true)
         {
             using var msg = request();
-            var token = await AuthorizeAsync(msg, ct).ConfigureAwait(false);
+            var token = await AuthorizeAsync(msg, null, ct).ConfigureAwait(false);
             var resp = await _http.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (token is null || resp.StatusCode != HttpStatusCode.Unauthorized || renewed) return resp;
             resp.Dispose();
@@ -163,7 +168,7 @@ internal sealed class SigillConnection : IDisposable
                     foreach (var h in headers) msg.Content.Headers.TryAddWithoutValidation(h.Key, h.Value);
                 }
                 if (idempotencyKey is not null) msg.Headers.Add("Idempotency-Key", idempotencyKey);
-                token = await AuthorizeAsync(msg, limit.Token).ConfigureAwait(false);
+                token = await AuthorizeAsync(msg, Left(), limit.Token).ConfigureAwait(false);
                 resp = await _http.SendAsync(msg, limit.Token).ConfigureAwait(false);
             }
             catch (SigillUnreachableException e) { error = e; }
@@ -172,12 +177,16 @@ internal sealed class SigillConnection : IDisposable
 
             if (resp is not null)
             {
-                if (token is not null && resp.StatusCode == HttpStatusCode.Unauthorized)
+                if (resp.StatusCode == HttpStatusCode.Unauthorized)
                 {
                     resp.Dispose();
+                    if (token is null) throw new SigillKeyRefusedException("Sigill does not take this API key (401).");
                     if (renewed) throw new SigillKeyRefusedException("Sigill does not take this key any more. Was the system disconnected?");
                     // Not done, since nobody was let in: ask for new access, once. A key that was disconnected is told so there.
+                    if (attempt == Pauses.Length)
+                        throw new SigillUnreachableException("Sigill did not let the call in, and it was the last try.", HttpStatusCode.Unauthorized);
                     renewed = true;
+                    attempt++;
                     Forget(token);
                     continue;
                 }
@@ -196,8 +205,7 @@ internal sealed class SigillConnection : IDisposable
                 if (error is not null) throw error;
                 // A 502 with a list of failures is an answer: every timestamp service failed. The caller tells.
                 var status = (int)resp!.StatusCode;
-                if (status is not (429 or 502 or 503 or 504)
-                    || status == 502 && (await JsonAsync(resp).ConfigureAwait(false))?["failures"] is not null) return resp;
+                if (status == 409 || status == 502 && (await JsonAsync(resp).ConfigureAwait(false))?["failures"] is not null) return resp;
                 resp.Dispose();
                 throw new SigillUnreachableException($"Sigill is busy or away ({status}).", (HttpStatusCode)status);
             }
@@ -218,7 +226,7 @@ internal sealed class SigillConnection : IDisposable
         {
             if (_key is not null)
             {
-                await TokenAsync(limit.Token).ConfigureAwait(false);
+                await TokenAsync(null, limit.Token).ConfigureAwait(false);
                 return new ConnectionCheck(true, null, false, _access?.May ?? []);
             }
             using var resp = await _http.GetAsync("/seal/certificates", limit.Token).ConfigureAwait(false);
@@ -240,10 +248,10 @@ internal sealed class SigillConnection : IDisposable
     // ---------------------------------------------------------- access
 
     /// <summary>Puts access on the request; the token used, or null for a client that signs in with an API key of its own.</summary>
-    private async Task<string?> AuthorizeAsync(HttpRequestMessage msg, CancellationToken ct)
+    private async Task<string?> AuthorizeAsync(HttpRequestMessage msg, TimeSpan? left, CancellationToken ct)
     {
         if (_key is null) return null;
-        var token = await TokenAsync(ct).ConfigureAwait(false);
+        var token = await TokenAsync(left, ct).ConfigureAwait(false);
         msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return token;
     }
@@ -255,19 +263,21 @@ internal sealed class SigillConnection : IDisposable
     }
 
     /// <summary>Fifteen minutes of access at a time, shared by all callers. Renewed after ten, so a short outage is never noticed.</summary>
-    private async Task<string> TokenAsync(CancellationToken ct)
+    private async Task<string> TokenAsync(TimeSpan? left, CancellationToken ct)
     {
         var held = Volatile.Read(ref _access);
         var now = Clock();
         if (held is not null && now < held.RenewAt) return held.Token;
         if (held is not null && now < held.EndsAt)
         {
-            // Still good. One caller renews it; when that fails the work goes on, and it is tried again in a while.
+            // Still good. One caller renews it; when that fails the work goes on, and it is tried again in a while. It gets a part
+            // of the time only, so that the call it is for can still be made.
             if (!_one.Wait(0)) return held.Token;
             try
             {
                 using var soon = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                soon.CancelAfter(TimeSpan.FromSeconds(5));
+                var part = (left ?? TimeSpan.FromSeconds(15)) / 3;
+                soon.CancelAfter(part <= TimeSpan.Zero ? TimeSpan.Zero : part < TimeSpan.FromSeconds(5) ? part : TimeSpan.FromSeconds(5));
                 return await FetchAsync(soon.Token).ConfigureAwait(false);
             }
             catch (Exception e) when (e is SigillUnreachableException or OperationCanceledException && !ct.IsCancellationRequested)

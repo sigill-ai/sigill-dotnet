@@ -63,7 +63,7 @@ internal sealed class Gateway
         _seals = new SealCounter(sigill ?? new HttpClientHandler { AllowAutoRedirect = false });
         var http = new HttpClient(_seals) { BaseAddress = config.BaseUrl, Timeout = TimeSpan.FromSeconds(30) };
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        if (apiKey.StartsWith("sgk_", StringComparison.Ordinal)) _client = SigillClient.WithKey(http, apiKey);
+        if (apiKey.Contains("sgk_", StringComparison.Ordinal)) _client = SigillClient.WithKey(http, apiKey);
         else
         {
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);

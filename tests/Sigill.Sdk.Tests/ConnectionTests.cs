@@ -105,7 +105,7 @@ public class ConnectionTests
     [Fact]
     public void Half_a_key_is_told_at_once_and_not_repeated_in_the_message()
     {
-        foreach (var bad in new[] { Key[..^3], Key + "AAAA", "sgk_", Key[..^1] + "!", "sgk_" + new string('A', 64) })
+        foreach (var bad in new[] { Key[..^3], Key + "AAAA", "sgk_", Key[..^1] + "!", "sgk_" + new string('A', 64), $"\"{Key}\"", "SIGILL_KEY=" + Key })
             FluentActions.Invoking(() => new SigillClient(bad)).Should().Throw<ArgumentException>()
                 .Where(e => e.Message.Contains("whole key") && (bad.Length < 8 || !e.Message.Contains(bad)));
     }
@@ -180,6 +180,8 @@ public class ConnectionTests
 
     [Theory]
     [InlineData(0)]
+    [InlineData(408)]
+    [InlineData(500)]
     [InlineData(429)]
     [InlineData(502)]
     [InlineData(503)]
@@ -203,6 +205,60 @@ public class ConnectionTests
         var began = _now;
         await FluentActions.Awaiting(() => Seal(Client(sigill, timeout: 2))).Should().ThrowAsync<SigillUnreachableException>();
         (_now - began).Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task Renewed_access_counts_as_one_of_the_five_tries()
+    {
+        var sigill = new Sigill();
+        Fill(sigill.Script, 503, 503, 503, 503, 401);
+        await FluentActions.Awaiting(() => Seal(Client(sigill))).Should().ThrowAsync<SigillUnreachableException>();
+        sigill.Calls.Should().HaveCount(5);
+    }
+
+    [Fact]
+    public async Task A_key_with_a_space_around_it_is_still_the_key()
+    {
+        var sigill = new Sigill();
+        var client = SigillClient.WithKey(new HttpClient(sigill) { BaseAddress = new Uri("https://api.sigill.test") }, $" {Key}\n");
+        (await Seal(client)).Should().Be("proof");
+        // The other way in builds its own HttpClient: what matters is that it is taken for a system's key, and so never sent.
+        SystemKey.Is(Key).Should().BeTrue();
+        FluentActions.Invoking(() => new SigillClient(" " + Key).Dispose()).Should().NotThrow();
+        FluentActions.Invoking(() => new SigillClient(" x" + Key)).Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task A_wrong_api_key_is_refused()
+    {
+        var sigill = new Sigill();
+        var http = new HttpClient(sigill) { BaseAddress = new Uri("https://api.sigill.test") };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "old");
+        await FluentActions.Awaiting(() => Seal(new SigillClient(http))).Should().ThrowAsync<SigillKeyRefusedException>();
+        sigill.Calls.Should().ContainSingle();
+    }
+
+    /// <summary>Takes everything but a renewal, which hangs.</summary>
+    private sealed class RenewalHangs(Sigill inner) : DelegatingHandler(inner)
+    {
+        public bool Hang;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+        {
+            if (Hang && r.RequestUri!.AbsolutePath == "/oauth/token") await Task.Delay(Timeout.Infinite, ct);
+            return await base.SendAsync(r, ct);
+        }
+    }
+
+    [Fact]
+    public async Task A_renewal_that_hangs_leaves_time_for_the_call()
+    {
+        var handler = new RenewalHangs(new Sigill());
+        using var client = SigillClient.WithKey(new HttpClient(handler) { BaseAddress = new Uri("https://api.sigill.test"), Timeout = TimeSpan.FromSeconds(3) }, Key);
+        client.Clock = () => _now;
+        await Seal(client);
+        _now += TimeSpan.FromSeconds(660);
+        handler.Hang = true;
+        (await Seal(client)).Should().Be("proof");
     }
 
     private sealed class Silent : HttpMessageHandler

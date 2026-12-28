@@ -23,7 +23,7 @@ public sealed class SigillUnreachableException : SigillException
     internal SigillUnreachableException(string message, Exception inner) : base(message, inner) { }
     internal SigillUnreachableException(string message, System.Net.HttpStatusCode status) : base(message) => StatusCode = status;
 
-    /// <summary>The answer's status when something did answer (429, 502, 503 or 504), else null.</summary>
+    /// <summary>The answer's status when something did answer (408, 429, 500, 502, 503 or 504), else null.</summary>
     public System.Net.HttpStatusCode? StatusCode { get; }
 
     internal TimeSpan? RetryAfter { get; set; }

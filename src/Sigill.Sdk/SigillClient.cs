@@ -42,10 +42,10 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     /// <see cref="SigillUnreachableException"/>.</param>
     public SigillClient(string? apiKey = null, string baseUrl = DefaultBaseUrl, TimeSpan? timeout = null)
     {
-        var text = apiKey ?? Environment.GetEnvironmentVariable(SystemKey.Variable)?.Trim();
+        var text = (apiKey ?? Environment.GetEnvironmentVariable(SystemKey.Variable))?.Trim();
         if (string.IsNullOrWhiteSpace(text))
             throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}.", nameof(apiKey));
-        var key = text!.StartsWith(SystemKey.Prefix, StringComparison.Ordinal) ? new SystemKey(text) : null;
+        var key = SystemKey.Is(text!) ? new SystemKey(text) : null;
         // No redirects: a request with the key's access and a run's envelopes goes to the configured host or nowhere.
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             { BaseAddress = new Uri(baseUrl), Timeout = timeout ?? TimeSpan.FromSeconds(30) };
@@ -87,7 +87,7 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         if (http.DefaultRequestHeaders.Authorization is not null)
             throw new ArgumentException("Leave the Authorization header off: the client signs in with the key itself.", nameof(http));
         key = (key ?? Environment.GetEnvironmentVariable(SystemKey.Variable))?.Trim();
-        if (key is null || !key.StartsWith(SystemKey.Prefix, StringComparison.Ordinal))
+        if (key is null || !SystemKey.Is(key))
             throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}: it starts with {SystemKey.Prefix}.", nameof(key));
         return new SigillClient(new SigillConnection(http, new SystemKey(key)));
     }
