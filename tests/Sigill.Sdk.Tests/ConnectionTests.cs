@@ -285,8 +285,9 @@ public class ConnectionTests
     {
         using var client = SigillClient.WithKey(new HttpClient(new Silent()) { BaseAddress = new Uri("https://api.sigill.test"), Timeout = TimeSpan.FromMilliseconds(300) }, Key);
         await FluentActions.Awaiting(() => Seal(client)).Should().ThrowAsync<SigillUnreachableException>().WaitAsync(TimeSpan.FromSeconds(20));
+        using var patient = SigillClient.WithKey(new HttpClient(new Silent()) { BaseAddress = new Uri("https://api.sigill.test"), Timeout = TimeSpan.FromMinutes(5) }, Key);
         using var cancel = new CancellationTokenSource(50);
-        await FluentActions.Awaiting(() => client.SealCadesAsync([1], Cert, cancellationToken: cancel.Token)).Should().ThrowAsync<OperationCanceledException>();
+        await FluentActions.Awaiting(() => patient.SealCadesAsync([1], Cert, cancellationToken: cancel.Token)).Should().ThrowAsync<OperationCanceledException>();
     }
 
     [Fact]
