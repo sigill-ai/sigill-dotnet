@@ -142,7 +142,7 @@ internal sealed record GatewayConfig
                     throw new ConfigException($"server {name}: env must be an object of strings");
                 foreach (var v in e.EnumerateObject())
                 {
-                    if (IsApiKeyName(v.Name)) throw new ConfigException($"server {name}: env must not set SIGILL_API_KEY");
+                    if (IsApiKeyName(v.Name)) throw new ConfigException($"server {name}: env must not set SIGILL_KEY or SIGILL_API_KEY");
                     env[v.Name] = v.Value.GetString()!;
                 }
             }
@@ -153,7 +153,8 @@ internal sealed record GatewayConfig
 
     /// <summary>The API key's variable, by name ignoring ASCII case (§9, §11).</summary>
     public static bool IsApiKeyName(string name) =>
-        name.Length == 14 && name.All(char.IsAscii) && string.Equals(name, "SIGILL_API_KEY", StringComparison.OrdinalIgnoreCase); // ASCII case only: not U+0131 for I
+        name.All(char.IsAscii) && (string.Equals(name, "SIGILL_KEY", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "SIGILL_API_KEY", StringComparison.OrdinalIgnoreCase)); // ASCII case only: not U+0131 for I
 
     private static void Members(JsonElement o, string what, params string[] allowed)
     {

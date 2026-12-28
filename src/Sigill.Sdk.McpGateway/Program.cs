@@ -37,7 +37,7 @@ internal static class Program
         try
         {
             return await RunAsync(args, Console.OpenStandardInput(), Console.OpenStandardOutput(), Console.Error,
-                Environment.GetEnvironmentVariable("SIGILL_API_KEY"), sigill: null, engine: null, abort.Token).ConfigureAwait(false);
+                Environment.GetEnvironmentVariable("SIGILL_KEY") is { Length: > 0 } key ? key : Environment.GetEnvironmentVariable("SIGILL_API_KEY"), sigill: null, engine: null, abort.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -73,7 +73,7 @@ internal static class Program
             if (command == "pin") return await Gateway.PinAsync(config, stdout, log, Version).ConfigureAwait(false);
             if (string.IsNullOrEmpty(apiKey))
             {
-                log.Write("SIGILL_API_KEY is not set");
+                log.Write("SIGILL_KEY is not set");
                 return 2;
             }
             engine ??= new CedarEngine();

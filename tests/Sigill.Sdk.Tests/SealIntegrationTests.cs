@@ -255,16 +255,18 @@ public class SealIntegrationTests
                 ["latencyMs"] = 412,
             });
 
+        var answer = new JsonObject
+        {
+            ["message"] = "All enabled TSAs failed.",
+            ["attemptsTried"] = 2,
+            ["failures"] = failuresJson,
+        }.ToJsonString();
         var handler = new FakeHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)
         {
-            Content = new StringContent(new JsonObject
-            {
-                ["message"] = "All enabled TSAs failed.",
-                ["attemptsTried"] = 2,
-                ["failures"] = failuresJson,
-            }.ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = new StringContent(answer, Encoding.UTF8, "application/json"),
         }));
         var client = ClientWith(handler);
+        client.RetryDelay = (_, _) => Task.CompletedTask;
 
         var env = new EnvelopeBuilder()
             .WithPurpose("x").WithActor("user", "u").WithActivity("a").WithModel("p", "n")

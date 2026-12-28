@@ -45,12 +45,70 @@ Targets `net8.0`, `net9.0`, and `netstandard2.1`. Single dependency on
 `System.Security.Cryptography.Pkcs` for RFC 3161 token parsing — built into the
 runtime since .NET Core 2.1.
 
+## Connecting your system
+
+1. At sigill.ai, open **Connections**, choose **Your own system**, give it a name and choose what it may do.
+2. You get a key that starts with `sgk_`. It is shown once. Put it where your system keeps its secrets, as the
+   environment variable `SIGILL_KEY`.
+3. `new SigillClient()` finds it there. There is nothing to run or log in to.
+
+The key itself is never sent. The SDK uses it to sign a short request, and gets access for 15 minutes at a time, when
+your code first uses Sigill. Any number of containers can share one key. Disconnect the system under Connections and
+its access ends at once.
+
+Behind a proxy or a private certificate authority, bring your own `HttpClient`: `SigillClient.WithKey(http)`. Leave the
+Authorization header off it, and turn redirects off on its handler.
+
+`new SigillClient("sigill_...")` with one of the older API keys works until 31 January 2027.
+
+## When Sigill cannot be reached
+
+Your system should not go down because Sigill does.
+
+- **Making the client calls nobody**, so your program starts whether or not Sigill answers. To know at startup, ask:
+
+  ```csharp
+  var check = await client.CheckConnectionAsync();   // never throws, and takes ten seconds at the most
+  if (!check.Ok)
+      logger.LogWarning("Sigill: {Problem} ({What})", check.Problem, check.TryLater ? "try later" : "someone has to fix this");
+  ```
+
+- **Access is renewed early**, after 10 of its 15 minutes. If that fails, the SDK carries on with what it has and tries
+  again.
+- **A call is tried up to five times** when there is no answer, or 408, 429, 500, 502, 503 or 504, with growing pauses
+  and within the client's timeout (30 seconds in all, unless you set it: `new SigillClient(timeout: TimeSpan.FromSeconds(5))`;
+  with your own `HttpClient`, its `Timeout`). Every try carries the same `Idempotency-Key`, so however often it is
+  sent, one proof is made and one is counted.
+- **Then it throws, and the two kinds are told apart:**
+
+  | Exception | Means | Do |
+  |---|---|---|
+  | `SigillUnreachableException` | no answer, or busy (`StatusCode` says which) | carry on, make the proof later |
+  | `SigillKeyRefusedException` | the key is wrong, was disconnected, or may not do this | have an owner look under Connections |
+
+  Both are `SigillException`s. Before 0.21 the first of them came as an `HttpRequestException` or a
+  `TaskCanceledException` from most calls: change the `catch` when you upgrade.
+
+No proof is ever reported that was not made. If your work can go on without one, keep the hash or the envelope and
+make the proof later; the time it proves is then the later one:
+
+```csharp
+try
+{
+    var evidence = await client.SealAsync(envelope, payloads);
+}
+catch (SigillUnreachableException)
+{
+    await SaveForLaterAsync(envelope, payloads);   // yours: a table, a queue, a file
+}
+```
+
 ## 30-second example
 
 ```csharp
 using Sigill.Sdk;
 
-await using var client = new SigillClient(apiKey: "sigill_..."); // Settings → API Keys at sigill.ai
+await using var client = new SigillClient(); // reads your system's key from SIGILL_KEY, see "Connecting your system"
 
 var envelope = new EnvelopeBuilder()
     .WithPurpose(category: "summarization", businessContext: "support-ticket-summary")
@@ -837,7 +895,7 @@ delegated child run; `approval`, a call denied, approved with `covers`, retried 
 guard decided and the verification of the run with the engine:
 
 ```sh
-SIGILL_API_KEY=… SIGILL_CERTIFICATE_ID=… dotnet run --project examples/Sigill.Sdk.Examples -- loop
+SIGILL_KEY=… SIGILL_CERTIFICATE_ID=… dotnet run --project examples/Sigill.Sdk.Examples -- loop
 # SIGILL_BASE_URL selects another endpoint; SIGILL_CA_BUNDLE (a PEM file) makes only that CA trusted for it.
 ```
 
@@ -947,8 +1005,8 @@ dotnet tool install --global Sigill.Sdk.McpGateway
 
 Optional members: `baseUrl` (https; http only to a loopback host), `activity` (default `mcp-session`),
 `timestampPolicy` (all four members), `qualified`, `deliver` (default `true`), `disclosePolicy`, and
-`callTimeoutSeconds` (default 300). The API key comes from the environment variable `SIGILL_API_KEY` only, and is
-removed from every server's environment. A bare `command` is looked up in `PATH` only, never in the working
+`callTimeoutSeconds` (default 300). The key comes from the environment variable `SIGILL_KEY` (or, until
+31 January 2027, an API key from `SIGILL_API_KEY`), and is removed from every server's environment. A bare `command` is looked up in `PATH` only, never in the working
 directory; on Windows, batch files such as `npx.cmd` are not found by name: use `"command": "cmd"` with
 `"args": ["/c", "npx", …]`, or the file's full path.
 
@@ -965,7 +1023,7 @@ sigill-mcp-gateway pin --config gateway.json > tools.json
 
 ```json
 { "mcpServers": { "sigill": { "command": "sigill-mcp-gateway", "args": ["run", "--config", "/path/to/gateway.json"],
-  "env": { "SIGILL_API_KEY": "<your API key>" } } } }
+  "env": { "SIGILL_KEY": "sgk_..." } } } }
 ```
 
 A refused call is answered as a tool error whose `_meta["ai.sigill/refusal"]` carries the `reason` (`rule`,
@@ -1126,15 +1184,10 @@ in the envelope; store the bytes separately under your normal data-retention
 policy. When you delete them later (right-to-erasure, retention expiry), the
 sealed envelope still proves the call happened, just not what was in it.
 
-Register `SigillClient` once at startup with `IHttpClientFactory`:
+Register one client at startup and share it. It is safe for concurrent calls, and holds the access it gets:
 
 ```csharp
-services.AddHttpClient<ISigillAiEvidenceClient, SigillClient>(http =>
-{
-    http.BaseAddress = new Uri("https://api.sigill.ai");
-    http.DefaultRequestHeaders.Authorization =
-        new AuthenticationHeaderValue("Bearer", configuration["Sigill:ApiKey"]);
-});
+services.AddSingleton<ISigillAiEvidenceClient>(_ => new SigillClient(configuration["Sigill:Key"]));
 ```
 
 ## Cross-language interop

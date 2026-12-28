@@ -59,12 +59,16 @@ internal sealed class Gateway
         _log = log;
         _version = version;
         _engine = engine;
-        // No redirects: the API key and the run's envelopes go to the configured host or nowhere (as the SDK's own client).
+        // No redirects: the key's access and the run's envelopes go to the configured host or nowhere (as the SDK's own client).
         _seals = new SealCounter(sigill ?? new HttpClientHandler { AllowAutoRedirect = false });
         var http = new HttpClient(_seals) { BaseAddress = config.BaseUrl, Timeout = TimeSpan.FromSeconds(30) };
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        _client = new SigillClient(http);
+        if (apiKey.StartsWith("sgk_", StringComparison.Ordinal)) _client = SigillClient.WithKey(http, apiKey);
+        else
+        {
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            _client = new SigillClient(http);
+        }
         _consequential = ConsequentialTools(config.ControlSet);
         foreach (var s in servers)
         {

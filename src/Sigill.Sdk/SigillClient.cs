@@ -28,18 +28,30 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     /// <summary>Default Sigill API base URL.</summary>
     public const string DefaultBaseUrl = "https://api.sigill.ai";
 
-    private readonly HttpClient _http;
+    private readonly SigillConnection _http;
     private readonly bool _ownsHttp;
 
-    /// <summary>Construct a client with an API key (or JWT). Owns its own HttpClient.</summary>
-    public SigillClient(string apiKey, string baseUrl = DefaultBaseUrl, TimeSpan? timeout = null)
+    /// <summary>
+    /// Construct a client. Owns its own HttpClient. Calls nobody, so a program starts also when Sigill is down;
+    /// <see cref="CheckConnectionAsync"/> tells whether the key works.
+    /// </summary>
+    /// <param name="apiKey">The system's key (<c>sgk_…</c>), by default read from the environment variable <c>SIGILL_KEY</c>. An API
+    /// key still works until 31 January 2027.</param>
+    /// <param name="baseUrl">Where Sigill is.</param>
+    /// <param name="timeout">How long one call may take in all, trying again included; 30 seconds by default. After that it throws
+    /// <see cref="SigillUnreachableException"/>.</param>
+    public SigillClient(string? apiKey = null, string baseUrl = DefaultBaseUrl, TimeSpan? timeout = null)
     {
-        if (string.IsNullOrWhiteSpace(apiKey)) throw new ArgumentException("apiKey is required", nameof(apiKey));
-        // No redirects: a request with the API key and a run's envelopes goes to the configured host or nowhere.
-        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        var text = apiKey ?? Environment.GetEnvironmentVariable(SystemKey.Variable)?.Trim();
+        if (string.IsNullOrWhiteSpace(text))
+            throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}.", nameof(apiKey));
+        var key = text!.StartsWith(SystemKey.Prefix, StringComparison.Ordinal) ? new SystemKey(text) : null;
+        // No redirects: a request with the key's access and a run's envelopes goes to the configured host or nowhere.
+        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             { BaseAddress = new Uri(baseUrl), Timeout = timeout ?? TimeSpan.FromSeconds(30) };
-        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        if (key is null) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", text);
+        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        _http = new SigillConnection(http, key);
         _ownsHttp = true;
     }
 
@@ -54,10 +66,37 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     /// </summary>
     public SigillClient(HttpClient http)
     {
-        _http = http ?? throw new ArgumentNullException(nameof(http));
-        if (_http.BaseAddress is null) throw new ArgumentException("HttpClient must have BaseAddress set.", nameof(http));
+        if (http is null) throw new ArgumentNullException(nameof(http));
+        if (http.BaseAddress is null) throw new ArgumentException("HttpClient must have BaseAddress set.", nameof(http));
+        _http = new SigillConnection(http, null);
         _ownsHttp = false;
     }
+
+    private SigillClient(SigillConnection connection) => _http = connection;
+
+    /// <summary>
+    /// A client on your own HttpClient (a proxy, a private certificate authority) that signs in with the system's key
+    /// (<c>sgk_…</c>), by default read from <c>SIGILL_KEY</c>. Leave the Authorization header off <paramref name="http"/>, and turn
+    /// redirects off. Make one and share it: each client asks for access of its own. A method and not a constructor, because
+    /// <c>IHttpClientFactory</c> refuses a class with two constructors that take an HttpClient.
+    /// </summary>
+    public static SigillClient WithKey(HttpClient http, string? key = null)
+    {
+        if (http is null) throw new ArgumentNullException(nameof(http));
+        if (http.BaseAddress is null) throw new ArgumentException("HttpClient must have BaseAddress set.", nameof(http));
+        if (http.DefaultRequestHeaders.Authorization is not null)
+            throw new ArgumentException("Leave the Authorization header off: the client signs in with the key itself.", nameof(http));
+        key = (key ?? Environment.GetEnvironmentVariable(SystemKey.Variable))?.Trim();
+        if (key is null || !key.StartsWith(SystemKey.Prefix, StringComparison.Ordinal))
+            throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}: it starts with {SystemKey.Prefix}.", nameof(key));
+        return new SigillClient(new SigillConnection(http, new SystemKey(key)));
+    }
+
+    /// <summary>
+    /// Does the key work, and is Sigill there? For the start of a program: never throws (except when you cancel it), waits at most
+    /// ten seconds, and writes a trace warning when the answer is no.
+    /// </summary>
+    public Task<ConnectionCheck> CheckConnectionAsync(CancellationToken cancellationToken = default) => _http.CheckAsync(cancellationToken);
 
     public void Dispose()
     {
@@ -792,7 +831,7 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         if (options.Reminders is not null) requestBody["reminders"] = options.Reminders;
         if (options.ReminderDays is not null) requestBody["reminderDays"] = options.ReminderDays;
 
-        using var resp = await PostIdempotentAsync("/seal/sign-hashes", requestBody, options.IdempotencyKey, cancellationToken).ConfigureAwait(false);
+        using var resp = await _http.PostAsJsonAsync("/seal/sign-hashes", requestBody, cancellationToken, options.IdempotencyKey).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
             var detail = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -813,59 +852,11 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         };
     }
 
-    // Repeats of an idempotent seal (agent profiles common §6.2): short, bounded, never a second signature.
-    private static readonly TimeSpan[] SealRetryDelays =
-        [TimeSpan.FromSeconds(0.5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)];
-    private static readonly TimeSpan SealRetryBudget = TimeSpan.FromSeconds(10);
+    /// <summary>The wait between attempts; tests replace it.</summary>
+    internal Func<TimeSpan, CancellationToken, Task> RetryDelay { get => _http.Delay; set => _http.Delay = value; }
 
-    /// <summary>The wait between repeats; tests replace it.</summary>
-    internal Func<TimeSpan, CancellationToken, Task> RetryDelay { get; set; } = Task.Delay;
-
-    /// <summary>POST once, or with an idempotency key, repeat transient failures with the same key and body.</summary>
-    private async Task<HttpResponseMessage> PostIdempotentAsync(string path, JsonObject body, string? key, CancellationToken ct)
-    {
-        if (key is null) return await _http.PostAsJsonAsync(path, body, ct).ConfigureAwait(false);
-        var waited = TimeSpan.Zero;
-        for (var attempt = 0; ; attempt++)
-        {
-            HttpResponseMessage? resp = null;
-            TimeSpan? delay = null;
-            Exception? error = null;
-            try
-            {
-                using var msg = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
-                msg.Headers.Add("Idempotency-Key", key);
-                resp = await _http.SendAsync(msg, ct).ConfigureAwait(false);
-                if (!await RetryableAsync(resp).ConfigureAwait(false)) return resp;
-                delay = resp.Headers.RetryAfter?.Delta is { } d ? (d > TimeSpan.FromSeconds(5) ? TimeSpan.FromSeconds(5) : d) : null;
-            }
-            catch (HttpRequestException e) { error = e; }
-            catch (TaskCanceledException e) when (!ct.IsCancellationRequested) { error = e; }   // the HttpClient timeout
-            if (attempt == SealRetryDelays.Length || waited >= SealRetryBudget)
-            {
-                if (resp is not null) return resp;
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error!);
-            }
-            resp?.Dispose();
-            var wait = delay ?? SealRetryDelays[attempt];
-            if (wait > SealRetryBudget - waited) wait = SealRetryBudget - waited;
-            await RetryDelay(wait, ct).ConfigureAwait(false);
-            waited += wait;
-        }
-    }
-
-    private static async Task<bool> RetryableAsync(HttpResponseMessage resp)
-    {
-        var status = (int)resp.StatusCode;
-        if (status is 408 or 429 or 500 or 502 or 503 or 504) return true;
-        if (status != 409) return false;
-        try
-        {
-            return JsonNode.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false)) is JsonObject problem
-                && problem["code"] is JsonValue code && code.TryGetValue<string>(out var c) && c == "idempotency_in_progress";
-        }
-        catch (System.Text.Json.JsonException) { return false; }
-    }
+    /// <summary>The clock access is timed with; tests replace it.</summary>
+    internal Func<TimeSpan> Clock { set => _http.Clock = value; }
 
     // ================================================== agent runs (Agent Evidence Profiles v1)
 
@@ -924,15 +915,16 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         try
         {
             var requested = _http.BaseAddress is { } baseAddress ? new Uri(baseAddress, IndexPath) : null;
-            using var request = new HttpRequestMessage(HttpMethod.Post, IndexPath) { Content = JsonContent.Create(IndexBody(artifact, controlSetDocument)) };
             // Headers first: the body is read against the same deadline, and only so far.
-            using var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            using var resp = await _http.SendOnceAsync(() => new HttpRequestMessage(HttpMethod.Post, IndexPath)
+                { Content = JsonContent.Create(IndexBody(artifact, controlSetDocument)) }, deadline.Token).ConfigureAwait(false);
             // An answer to a redirected request (a caller's HttpClient may follow redirects) is not the index's, whatever it says.
             if (requested is not null && resp.RequestMessage?.RequestUri is { } answered && answered != requested)
                 return AgentRunIndex.Answer.FromElsewhere((int)resp.StatusCode);
             var body = await AgentRunIndex.ReadAtMostAsync(resp.Content, deadline.Token).ConfigureAwait(false);
             return AgentRunIndex.Answer.From((int)resp.StatusCode, body);
         }
+        catch (SigillKeyRefusedException) { return AgentRunIndex.Answer.From(401, System.Text.Encoding.UTF8.GetBytes("{\"code\":\"key_refused\"}")); }
         catch (Exception ex) when (!ct.IsCancellationRequested) // the caller's cancellation is raised; everything else is an answer
         {
             // Our own SDK's words only: the exception's type, never its message.

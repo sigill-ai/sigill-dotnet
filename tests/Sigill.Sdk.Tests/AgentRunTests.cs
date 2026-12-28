@@ -932,7 +932,7 @@ public partial class AgentRunTests
         sealer.Keys[3].Should().Be(sealer.Keys[2]);
         sealer.Keys.Distinct().Count().Should().Be(sealer.Keys.Count - 1);
         sealer.Keys.Should().OnlyContain(k => k != null && k.StartsWith("sigill-agent:"));
-        waits.Should().Equal(TimeSpan.FromSeconds(0.5));
+        waits.Should().ContainSingle().Which.TotalSeconds.Should().BeInRange(0.25, 0.5);
         (await AgentRunVerifier.VerifyAsync(run.ToBundle(), StubVerify)).Verdict.Should().Be("run_finalized");
     }
 
@@ -992,27 +992,27 @@ public partial class AgentRunTests
     }
 
     [Fact]
-    public async Task AConnectionThatKeepsFailing_RaisesItsOwnError()
+    public async Task AConnectionThatKeepsFailing_SaysSigillWasNotReached()
     {
         var handler = new Answering(_ => throw new HttpRequestException("no route"));
         var waits = new List<TimeSpan>();
         using var client = new SigillClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.example") })
             { RetryDelay = (d, _) => { waits.Add(d); return Task.CompletedTask; } };
         await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert,
-            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<HttpRequestException>().WithMessage("no route");
+            new ObjectSignOptions { IdempotencyKey = "k" })).Should().ThrowAsync<SigillUnreachableException>().WithMessage("*no route*");
         handler.Calls.Should().Be(5);
     }
 
     [Fact]
-    public async Task WithoutAKey_NothingIsRepeated()
+    public async Task WithoutAKey_TheClientMakesOne_AndRepeatsWithIt()
     {
         var sealer = new StubSealer { FailOnCall = 0, FailStatus = HttpStatusCode.ServiceUnavailable };
         var waits = new List<TimeSpan>();
         using var client = NoWait(sealer, waits);
-        await client.Invoking(c => c.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert))
-            .Should().ThrowAsync<SigillException>();
-        sealer.Keys.Should().Equal(new string?[] { null });
-        waits.Should().BeEmpty();
+        await client.SignObjectHashesAsync(new string('a', 64), Array.Empty<SignedObjectDigest>(), Cert);
+        sealer.Keys.Should().HaveCount(2);
+        sealer.Keys.Distinct().Should().ContainSingle().Which.Should().NotBeNullOrEmpty();
+        waits.Should().ContainSingle();
     }
 
     [Fact]
