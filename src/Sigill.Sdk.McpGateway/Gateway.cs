@@ -66,6 +66,7 @@ internal sealed class Gateway
         if (apiKey.Contains("sgk_", StringComparison.Ordinal)) _client = SigillClient.WithKey(http, apiKey);
         else
         {
+            log.Write("API keys stop after 31 January 2027. Connect this gateway under Connections at sigill.ai and set SIGILL_KEY instead");
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             _client = new SigillClient(http);
         }

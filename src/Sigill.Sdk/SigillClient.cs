@@ -50,7 +50,12 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         // No redirects: a request with the key's access and a run's envelopes goes to the configured host or nowhere.
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             { BaseAddress = new Uri(baseUrl), Timeout = timeout ?? TimeSpan.FromSeconds(30) };
-        if (key is null) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", text);
+        if (key is null)
+        {
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", text);
+            if (!text!.StartsWith("eyJ", StringComparison.Ordinal)) // a login token is no API key
+                System.Diagnostics.Trace.TraceWarning("Sigill: API keys stop after 31 January 2027. Connect this system under Connections at sigill.ai and use its own key instead.");
+        }
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         _http = new SigillConnection(http, key);
         _ownsHttp = true;

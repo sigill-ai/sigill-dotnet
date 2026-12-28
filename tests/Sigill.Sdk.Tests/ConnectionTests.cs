@@ -359,4 +359,21 @@ public class ConnectionTests
             found.Problem.Should().NotBeNullOrEmpty();
         }
     }
+
+    [Fact]
+    public void An_api_key_still_works_and_says_when_it_stops()
+    {
+        using var told = new StringWriter();
+        using var listener = new System.Diagnostics.TextWriterTraceListener(told);
+        System.Diagnostics.Trace.Listeners.Add(listener);
+        try
+        {
+            new SigillClient("eyJ.login.token").Dispose();
+            new SigillClient(Key).Dispose();
+            told.ToString().Should().NotContain("API keys stop");
+            new SigillClient("old-key").Dispose();
+            told.ToString().Should().Contain("31 January 2027").And.NotContain("old-key");
+        }
+        finally { System.Diagnostics.Trace.Listeners.Remove(listener); }
+    }
 }
