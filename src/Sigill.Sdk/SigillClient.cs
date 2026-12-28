@@ -45,7 +45,8 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         var text = (apiKey ?? Environment.GetEnvironmentVariable(SystemKey.Variable))?.Trim();
         if (string.IsNullOrWhiteSpace(text))
             throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}.", nameof(apiKey));
-        var key = SystemKey.Is(text!) ? new SystemKey(text) : null;
+        // What is in SIGILL_KEY is a system's key or an error: never sent as if it were an API key.
+        var key = apiKey is null || SystemKey.Is(text!) ? new SystemKey(text!) : null;
         // No redirects: a request with the key's access and a run's envelopes goes to the configured host or nowhere.
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             { BaseAddress = new Uri(baseUrl), Timeout = timeout ?? TimeSpan.FromSeconds(30) };

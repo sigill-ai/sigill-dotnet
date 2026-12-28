@@ -226,6 +226,16 @@ public class ConnectionTests
         SystemKey.Is(Key).Should().BeTrue();
         FluentActions.Invoking(() => new SigillClient(" " + Key).Dispose()).Should().NotThrow();
         FluentActions.Invoking(() => new SigillClient(" x" + Key)).Should().Throw<ArgumentException>();
+        // In SIGILL_KEY, what is not a whole key is an error and never sent as if it were an API key.
+        var before = Environment.GetEnvironmentVariable("SIGILL_KEY");
+        try
+        {
+            Environment.SetEnvironmentVariable("SIGILL_KEY", Key[4..]);
+            FluentActions.Invoking(() => new SigillClient()).Should().Throw<ArgumentException>();
+            Environment.SetEnvironmentVariable("SIGILL_KEY", Key);
+            FluentActions.Invoking(() => new SigillClient().Dispose()).Should().NotThrow();
+        }
+        finally { Environment.SetEnvironmentVariable("SIGILL_KEY", before); }
     }
 
     [Fact]

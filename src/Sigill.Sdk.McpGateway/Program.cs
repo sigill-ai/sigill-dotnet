@@ -36,8 +36,14 @@ internal static class Program
         }
         try
         {
+            var key = Environment.GetEnvironmentVariable("SIGILL_KEY");
+            if (!string.IsNullOrEmpty(key) && !key.Contains("sgk_", StringComparison.Ordinal)) // never sent as if it were an API key
+            {
+                Console.Error.WriteLine("SIGILL_KEY is not a whole key from Sigill");
+                return 2;
+            }
             return await RunAsync(args, Console.OpenStandardInput(), Console.OpenStandardOutput(), Console.Error,
-                Environment.GetEnvironmentVariable("SIGILL_KEY") is { Length: > 0 } key ? key : Environment.GetEnvironmentVariable("SIGILL_API_KEY"), sigill: null, engine: null, abort.Token).ConfigureAwait(false);
+                string.IsNullOrEmpty(key) ? Environment.GetEnvironmentVariable("SIGILL_API_KEY") : key, sigill: null, engine: null, abort.Token).ConfigureAwait(false);
         }
         finally
         {
