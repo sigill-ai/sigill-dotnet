@@ -347,7 +347,7 @@ public class McpGatewayTests
     public async Task The_api_key_variable_in_any_ascii_case_never_reaches_a_server()
     {
         // Set before the server starts, so the server would inherit them: the fake server reports what it can see.
-        var names = OperatingSystem.IsWindows() ? new[] { "Sigill_Api_Key" } : new[] { "SIGILL_API_KEY", "sigill_api_key", "Sigill_Api_Key" };
+        var names = OperatingSystem.IsWindows() ? new[] { "Sigill_Api_Key" } : new[] { "SIGILL_API_KEY", "sigill_api_key", "Sigill_Api_Key", "SIGILL_KEY", "Sigill_Key" };
         foreach (var n in names) Environment.SetEnvironmentVariable(n, "must-not-pass");
         try
         {
@@ -435,7 +435,7 @@ public class McpGatewayTests
         var stderr = new StringWriter();
         var config = Config(c => c["certificateId"] = "ABCDEF01-2222-3333-4444-555555555555");
         (await Program.RunAsync(new[] { "run", "--config", config }, Stream.Null, Stream.Null, stderr, null, null, TestEngine.Shared, default)).Should().Be(2);
-        stderr.ToString().Should().Contain("SIGILL_API_KEY is not set").And.NotContain("invalid configuration");
+        stderr.ToString().Should().Contain("SIGILL_KEY is not set").And.NotContain("invalid configuration");
     }
 
     [Fact]
@@ -466,6 +466,7 @@ public class McpGatewayTests
     public void The_api_key_variable_is_matched_ignoring_ascii_case_only()
     {
         GatewayConfig.IsApiKeyName("sigill_Api_KEY").Should().BeTrue();
+        GatewayConfig.IsApiKeyName("sigill_Key").Should().BeTrue();
         GatewayConfig.IsApiKeyName("SIG\u0131LL_API_KEY").Should().BeFalse("U+0131 upper-cases to I, but not in ASCII");
         GatewayConfig.IsApiKeyName("SIGILL_API_KEY_2").Should().BeFalse();
     }

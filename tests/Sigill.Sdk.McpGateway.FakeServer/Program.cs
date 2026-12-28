@@ -73,7 +73,7 @@ while (stdin.ReadLine() is { } line)
                     break;
                 case "env":
                     var seen = string.Join(",", Environment.GetEnvironmentVariables().Keys.Cast<string>()
-                        .Where(k => k.Equals("SIGILL_API_KEY", StringComparison.OrdinalIgnoreCase) || k == "FAKE_ENV").OrderBy(k => k, StringComparer.Ordinal));
+                        .Where(k => k.Equals("SIGILL_API_KEY", StringComparison.OrdinalIgnoreCase) || k.Equals("SIGILL_KEY", StringComparison.OrdinalIgnoreCase) || k == "FAKE_ENV").OrderBy(k => k, StringComparer.Ordinal));
                     Send("{\"jsonrpc\":\"2.0\",\"id\":" + (id) + ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + (seen) + "\"}]}}");
                     break;
                 default:

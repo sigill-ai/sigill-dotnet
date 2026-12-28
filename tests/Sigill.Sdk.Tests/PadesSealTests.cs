@@ -258,7 +258,7 @@ public class PadesSealTests
         var handler = new FakeHandler((req, _) =>
         {
             req.RequestUri!.AbsolutePath.Should().Be("/seal/sign");
-            req.Content.Should().BeOfType<MultipartFormDataContent>();
+            req.Content!.Headers.ContentType!.MediaType.Should().Be("multipart/form-data");
             var resp = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent(sealedByServer),

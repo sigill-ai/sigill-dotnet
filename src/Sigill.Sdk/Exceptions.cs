@@ -14,6 +14,31 @@ public class SigillException : Exception
 }
 
 /// <summary>
+/// Sigill did not answer, or was busy, for as long as the call was allowed to try. Try later. No proof is returned that was not
+/// made. Sigill may still have made one whose answer was lost: making it again later is safe, and gives a second one with a
+/// later time.
+/// </summary>
+public sealed class SigillUnreachableException : SigillException
+{
+    internal SigillUnreachableException(string message, Exception inner) : base(message, inner) { }
+    internal SigillUnreachableException(string message, System.Net.HttpStatusCode status) : base(message) => StatusCode = status;
+
+    /// <summary>The answer's status when something did answer (408, 429, 500, 502, 503 or 504), else null.</summary>
+    public System.Net.HttpStatusCode? StatusCode { get; }
+
+    internal TimeSpan? RetryAfter { get; set; }
+}
+
+/// <summary>
+/// Sigill answered, and does not take the key: it is wrong, was disconnected, or may not do this. Trying again does not help. An
+/// owner of the organisation puts it right under Connections.
+/// </summary>
+public sealed class SigillKeyRefusedException : SigillException
+{
+    internal SigillKeyRefusedException(string message) : base(message) { }
+}
+
+/// <summary>
 /// A policy engine (<see cref="IPolicyEngine"/>) could not be loaded, or could not answer a call (for example a trap
 /// inside the engine, or its memory limit reached). A call the engine answers with <c>"type": "failure"</c> is an answer,
 /// not this exception, except that <see cref="AgentPolicy.Evaluate"/> raises it for one, with <see cref="Refused"/> set.

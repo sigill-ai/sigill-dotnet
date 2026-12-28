@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // dotnet run --project examples/Sigill.Sdk.Examples -- loop|graph|approval|mcp-server
-// Environment: SIGILL_BASE_URL (optional), SIGILL_API_KEY, SIGILL_CERTIFICATE_ID, SIGILL_CA_BUNDLE (optional: a PEM file of the
+// Environment: SIGILL_BASE_URL (optional), SIGILL_KEY, SIGILL_CERTIFICATE_ID, SIGILL_CA_BUNDLE (optional: a PEM file of the
 // private CA that issued the endpoint's TLS certificate; then only that bundle is trusted).
 
 using System.Net.Http.Headers;
@@ -41,9 +41,8 @@ using var http = new HttpClient(handler)
     BaseAddress = new Uri(Environment.GetEnvironmentVariable("SIGILL_BASE_URL") is { Length: > 0 } url ? url : SigillClient.DefaultBaseUrl),
     Timeout = TimeSpan.FromSeconds(60),
 };
-http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Env("SIGILL_API_KEY"));
 http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-using var client = new SigillClient(http);
+using var client = SigillClient.WithKey(http, Env("SIGILL_KEY"));
 using var engine = new CedarEngine();
 
 var certificateId = Guid.Parse(Env("SIGILL_CERTIFICATE_ID"));
