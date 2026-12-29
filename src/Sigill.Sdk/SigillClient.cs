@@ -104,6 +104,12 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     /// </summary>
     public Task<ConnectionCheck> CheckConnectionAsync(CancellationToken cancellationToken = default) => _http.CheckAsync(cancellationToken);
 
+    /// <summary>
+    /// Access to Sigill's API for a call this SDK does not make, as <c>Authorization: Bearer</c>. It lasts 15 minutes at the most,
+    /// so ask again for every job. Keep it out of logs.
+    /// </summary>
+    public Task<string> GetAccessTokenAsync(CancellationToken cancellationToken = default) => _http.AccessTokenAsync(cancellationToken);
+
     public void Dispose()
     {
         if (_ownsHttp) _http.Dispose();

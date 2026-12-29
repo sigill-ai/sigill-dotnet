@@ -344,6 +344,40 @@ public class ConnectionTests
     }
 
     [Fact]
+    public async Task Access_for_other_tools_is_given_and_tried_again()
+    {
+        var sigill = new Sigill();
+        Fill(sigill.TokenScript, 503, new HttpRequestException("away"));
+        var client = Client(sigill);
+        (await client.GetAccessTokenAsync()).Should().Be("access-3").And.Be(await client.GetAccessTokenAsync());
+
+        Fill(sigill.TokenScript, Json(HttpStatusCode.Unauthorized, """{"error":"invalid_client"}"""));
+        await FluentActions.Awaiting(() => Client(sigill).GetAccessTokenAsync()).Should().ThrowAsync<SigillKeyRefusedException>();
+
+        Fill(sigill.TokenScript, 503, 503, 503, 503, 503, 503);
+        await FluentActions.Awaiting(() => Client(sigill).GetAccessTokenAsync()).Should().ThrowAsync<SigillUnreachableException>();
+        sigill.TokenScript.Should().ContainSingle("it is told after five tries");
+        await FluentActions.Awaiting(() => new SigillClient("old-key").GetAccessTokenAsync()).Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task Access_for_other_tools_keeps_to_the_time_given_and_the_wait_asked_for()
+    {
+        var sigill = new Sigill();
+        var busy = new HttpResponseMessage((HttpStatusCode)429);
+        busy.Headers.Add("Retry-After", "3");
+        Fill(sigill.TokenScript, busy);
+        var start = _now;
+        (await Client(sigill).GetAccessTokenAsync()).Should().Be("access-2");
+        (_now - start).Should().Be(TimeSpan.FromSeconds(3));
+
+        Fill(sigill.TokenScript, 503, 503, 503, 503, 503);
+        start = _now;
+        await FluentActions.Awaiting(() => Client(sigill, timeout: 1).GetAccessTokenAsync()).Should().ThrowAsync<SigillUnreachableException>();
+        (_now - start).Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
     public async Task The_check_at_startup_never_throws()
     {
         var sigill = new Sigill();
