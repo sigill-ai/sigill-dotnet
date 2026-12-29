@@ -217,6 +217,29 @@ internal sealed class SigillConnection : IDisposable
         }
     }
 
+    public async Task<string> AccessTokenAsync(CancellationToken ct)
+    {
+        if (_key is null) throw new InvalidOperationException("Only a system's own key (sgk_…) gives access tokens.");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            foreach (var pause in Pauses)
+            {
+                try { return await TokenAsync(null, limit.Token).ConfigureAwait(false); }
+                catch (SigillUnreachableException)
+                {
+                    await Delay(TimeSpan.FromSeconds(pause * RandomNumberGenerator.GetInt32(50, 101) / 100), limit.Token).ConfigureAwait(false);
+                }
+            }
+            return await TokenAsync(null, limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
+        {
+            throw new SigillUnreachableException("Sigill did not answer in time.", e);
+        }
+    }
+
     public async Task<ConnectionCheck> CheckAsync(CancellationToken ct)
     {
         ConnectionCheck found;

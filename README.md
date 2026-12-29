@@ -59,6 +59,9 @@ its access ends at once.
 Behind a proxy or a private certificate authority, bring your own `HttpClient`: `SigillClient.WithKey(http)`. Leave the
 Authorization header off it, and turn redirects off on its handler.
 
+For a call the SDK does not make, `await client.GetAccessTokenAsync()` gives access to the API for the next 15 minutes, as
+`Authorization: Bearer`.
+
 `new SigillClient("sigill_...")` with one of the older API keys works until 31 January 2027.
 
 ## When Sigill cannot be reached
