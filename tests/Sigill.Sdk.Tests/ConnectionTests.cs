@@ -361,6 +361,23 @@ public class ConnectionTests
     }
 
     [Fact]
+    public async Task Access_for_other_tools_keeps_to_the_time_given_and_the_wait_asked_for()
+    {
+        var sigill = new Sigill();
+        var busy = new HttpResponseMessage((HttpStatusCode)429);
+        busy.Headers.Add("Retry-After", "3");
+        Fill(sigill.TokenScript, busy);
+        var start = _now;
+        (await Client(sigill).GetAccessTokenAsync()).Should().Be("access-2");
+        (_now - start).Should().Be(TimeSpan.FromSeconds(3));
+
+        Fill(sigill.TokenScript, 503, 503, 503, 503, 503);
+        start = _now;
+        await FluentActions.Awaiting(() => Client(sigill, timeout: 1).GetAccessTokenAsync()).Should().ThrowAsync<SigillUnreachableException>();
+        (_now - start).Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
     public async Task The_check_at_startup_never_throws()
     {
         var sigill = new Sigill();

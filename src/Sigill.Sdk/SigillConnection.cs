@@ -220,19 +220,23 @@ internal sealed class SigillConnection : IDisposable
     public async Task<string> AccessTokenAsync(CancellationToken ct)
     {
         if (_key is null) throw new InvalidOperationException("Only a system's own key (sgk_…) gives access tokens.");
+        var started = Clock();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(30));
+        limit.CancelAfter(_http.Timeout);
+        TimeSpan? Left() => _http.Timeout == Timeout.InfiniteTimeSpan ? null : _http.Timeout - (Clock() - started);
         try
         {
-            foreach (var pause in Pauses)
+            for (var attempt = 0; ; attempt++)
             {
-                try { return await TokenAsync(null, limit.Token).ConfigureAwait(false); }
-                catch (SigillUnreachableException)
+                TimeSpan pause;
+                try { return await TokenAsync(Left(), limit.Token).ConfigureAwait(false); }
+                catch (SigillUnreachableException e) when (attempt < Pauses.Length)
                 {
-                    await Delay(TimeSpan.FromSeconds(pause * RandomNumberGenerator.GetInt32(50, 101) / 100), limit.Token).ConfigureAwait(false);
+                    pause = e.RetryAfter ?? TimeSpan.FromSeconds(Pauses[attempt] * RandomNumberGenerator.GetInt32(50, 101) / 100);
+                    if (Left() is { } left && left <= pause) throw;
                 }
+                await Delay(pause, limit.Token).ConfigureAwait(false);
             }
-            return await TokenAsync(null, limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
         {
