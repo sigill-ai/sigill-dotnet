@@ -109,9 +109,11 @@ catch (SigillUnreachableException)
 ## 30-second example
 
 ```csharp
+using System.Diagnostics;
+using System.Text.Json.Nodes;
 using Sigill.Sdk;
 
-await using var client = new SigillClient(); // reads your system's key from SIGILL_KEY, see "Connecting your system"
+using var client = new SigillClient(); // reads your system's key from SIGILL_KEY, see "Connecting your system"
 
 var envelope = new EnvelopeBuilder()
     .WithPurpose(category: "summarization", businessContext: "support-ticket-summary")
@@ -165,7 +167,7 @@ var envelope = new EnvelopeBuilder()
     })
     .Build();
 
-var sealed_ = await client.SealAsync(envelope, externalPayloads: new()
+var sealed_ = await client.SealAsync(envelope, externalPayloads: new Dictionary<string, byte[]>
 {
     ["prompt"] = promptBytes,
     ["output"] = responseBytes,
@@ -178,7 +180,7 @@ When you later need to audit, supply the bytes again — verify confirms they ha
 to the same registered values:
 
 ```csharp
-var result = await client.VerifyAsync(sealed_, new()
+var result = await client.VerifyAsync(sealed_, new Dictionary<string, byte[]>
 {
     ["prompt"] = promptBytes,
     ["output"] = responseBytes,
@@ -191,7 +193,7 @@ If the bytes have been deleted or modified, verification reports exactly which
 
 ```csharp
 var result = await client.VerifyAsync(sealed_,
-    new() { ["prompt"] = promptBytes }); // 'output' deliberately omitted
+    new Dictionary<string, byte[]> { ["prompt"] = promptBytes }); // 'output' deliberately omitted
 // result.IsValid       -> false
 // result.Issues[0].Kind   -> VerificationIssueKind.HashMismatch
 // result.Issues[0].Target -> "output"
@@ -398,7 +400,7 @@ var result = await client.SealPreparedPadesAsync(checkpoint.Bytes, certId);
 // ... process dies before result.SealedPdf was persisted? Resume later:
 
 byte[]? cms = await client.GetSealCmsAsync(operationId);  // escrowed CMS
-byte[] sealed = SigillClient.CompletePades(Load(), cms!); // offline recovery
+byte[] sealedPdf = SigillClient.CompletePades(Load(), cms!); // offline recovery
 ```
 
 `CompletePades` needs no network and recovers a **valid sealed PDF at the
@@ -523,9 +525,10 @@ var evaluation = await verifierClient.SealControlEvaluationAsync(new ControlEval
 File.WriteAllText("run.json", bundle.WithEvaluations(evaluation).ToJsonString());
 ```
 
-Later, anyone holding the bundle can verify it:
+Later, anyone holding the bundle can verify it, without an account or a key:
 
 ```csharp
+using var client = SigillClient.ForChecking();
 var result = await client.VerifyAgentRunAsync(AgentRunBundle.Parse(File.ReadAllText("run.json")));
 // result.Verdict     -> "run_finalized" | "run_open" | "run_invalid"
 // result.Checks      -> correlation, sequence, chain, envelope, signatures,
@@ -850,7 +853,7 @@ var run = await client.StartAgentRunAsync(agent, new AgentRunOptions
 {
     CertificateId = certId, Activity = "support-session",
     ControlSet = AgentPolicy.ControlSetFromDocument(controlSetBytes),
-    Enforcement = new AgentEnforcement(engine) { OnEvent = e => log.Information("guard {Kind} {Reason}", e.Kind, e.Reason) },
+    Enforcement = new AgentEnforcement(engine) { OnEvent = e => log.LogInformation("guard {Kind} {Reason}", e.Kind, e.Reason) },
 });
 
 try
