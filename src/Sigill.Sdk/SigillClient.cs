@@ -44,7 +44,7 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     {
         var text = (apiKey ?? Environment.GetEnvironmentVariable(SystemKey.Variable))?.Trim();
         if (string.IsNullOrWhiteSpace(text))
-            throw new ArgumentException($"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}.", nameof(apiKey));
+            throw new ArgumentException(SigillConnection.NoKey, nameof(apiKey));
         // What is in SIGILL_KEY is a system's key or an error: never sent as if it were an API key.
         var key = apiKey is null || SystemKey.Is(text!) ? new SystemKey(text!) : null;
         // No redirects: a request with the key's access and a run's envelopes goes to the configured host or nowhere.
@@ -78,7 +78,18 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
         _ownsHttp = false;
     }
 
-    private SigillClient(SigillConnection connection) => _http = connection;
+    private SigillClient(SigillConnection connection, bool ownsHttp = false) => (_http, _ownsHttp) = (connection, ownsHttp);
+
+    /// <summary>
+    /// A client for whoever is handed a file to check: no account and no key. It can verify runs, envelopes and seals, and look up
+    /// published artifacts. Everything else throws <see cref="SigillKeyRefusedException"/> before anything is sent. A key in
+    /// <c>SIGILL_KEY</c> is not used.
+    /// </summary>
+    public static SigillClient ForChecking(string baseUrl = DefaultBaseUrl, TimeSpan? timeout = null) =>
+        ForChecking(new HttpClientHandler { AllowAutoRedirect = false }, baseUrl, timeout);
+
+    internal static SigillClient ForChecking(HttpMessageHandler handler, string baseUrl, TimeSpan? timeout) =>
+        new(new SigillConnection(new HttpClient(handler) { BaseAddress = new Uri(baseUrl), Timeout = timeout ?? TimeSpan.FromSeconds(30) }, null, checksOnly: true), ownsHttp: true);
 
     /// <summary>
     /// A client on your own HttpClient (a proxy, a private certificate authority) that signs in with the system's key
@@ -955,6 +966,7 @@ public sealed class SigillClient : ISigillAiEvidenceClient, IDisposable
     public async Task<AgentRunDelivery> DeliverAgentRunAsync(AgentRunBundle bundle, CancellationToken cancellationToken = default)
     {
         if (bundle is null) throw new ArgumentNullException(nameof(bundle));
+        _http.MaySend(IndexPath);
         var chain = new List<AgentRunArtifact>();
         if (bundle.ControlArtifact is { } control) chain.Add(control);
         chain.AddRange(bundle.Artifacts.OrderBy(a => a.Seq ?? int.MaxValue));

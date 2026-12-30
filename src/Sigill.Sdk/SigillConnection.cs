@@ -95,7 +95,19 @@ internal sealed class SigillConnection : IDisposable
 
     private sealed record Access(string Token, TimeSpan RenewAt, TimeSpan EndsAt, string[] May);
 
-    public SigillConnection(HttpClient http, SystemKey? key) => (_http, _key) = (http, key);
+    private readonly bool _checksOnly;
+
+    internal const string NoKey = $"No key. Connect your system under Connections at sigill.ai and set {SystemKey.Variable}.";
+    // What Sigill answers without a key: checking, and the public lookup. Digests and signatures only.
+    private static readonly string[] Checks = ["/seal/verify-objects", "/seal/verify-hash", "/api/lookup/"];
+
+    public SigillConnection(HttpClient http, SystemKey? key, bool checksOnly = false) => (_http, _key, _checksOnly) = (http, key, checksOnly);
+
+    /// <summary>Throws for a client without a key, unless the path is one that needs none.</summary>
+    public void MaySend(string? path)
+    {
+        if (_checksOnly && !Checks.Any(c => path?.StartsWith(c, StringComparison.Ordinal) == true)) throw new SigillKeyRefusedException(NoKey);
+    }
 
     public Uri? BaseAddress => _http.BaseAddress;
 
@@ -123,6 +135,7 @@ internal sealed class SigillConnection : IDisposable
         for (var renewed = false; ; renewed = true)
         {
             using var msg = request();
+            MaySend(msg.RequestUri?.OriginalString);
             var token = await AuthorizeAsync(msg, null, ct).ConfigureAwait(false);
             var resp = await _http.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (token is null || resp.StatusCode != HttpStatusCode.Unauthorized || renewed) return resp;
@@ -133,6 +146,7 @@ internal sealed class SigillConnection : IDisposable
 
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, HttpContent? content, string? idempotencyKey, CancellationToken ct)
     {
+        MaySend(path);
         // Read once, so that every attempt is the same request, byte for byte. A request that makes something carries a key of
         // its own: however often it is sent, Sigill makes one timestamp or seal, and counts one.
         byte[]? body = null;
@@ -180,7 +194,7 @@ internal sealed class SigillConnection : IDisposable
                 if (resp.StatusCode == HttpStatusCode.Unauthorized)
                 {
                     resp.Dispose();
-                    if (token is null) throw new SigillKeyRefusedException("Sigill does not take this API key (401).");
+                    if (token is null) throw new SigillKeyRefusedException(_checksOnly ? NoKey : "Sigill does not take this API key (401).");
                     if (renewed) throw new SigillKeyRefusedException("Sigill does not take this key any more. Was the system disconnected?");
                     // Not done, since nobody was let in: ask for new access, once. A key that was disconnected is told so there.
                     if (attempt == Pauses.Length)
@@ -219,6 +233,7 @@ internal sealed class SigillConnection : IDisposable
 
     public async Task<string> AccessTokenAsync(CancellationToken ct)
     {
+        if (_checksOnly) throw new SigillKeyRefusedException(NoKey);
         if (_key is null) throw new InvalidOperationException("Only a system's own key (sgk_…) gives access tokens.");
         var started = Clock();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -247,6 +262,11 @@ internal sealed class SigillConnection : IDisposable
     public async Task<ConnectionCheck> CheckAsync(CancellationToken ct)
     {
         ConnectionCheck found;
+        if (_checksOnly)
+        {
+            Trace.TraceWarning("Sigill is not ready: " + NoKey);
+            return new ConnectionCheck(false, NoKey, false, []);
+        }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(10));
         try

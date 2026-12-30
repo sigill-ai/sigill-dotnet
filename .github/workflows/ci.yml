@@ -34,6 +34,9 @@ jobs:
         run: dotnet build --configuration Release --no-restore
       - name: Test
         run: dotnet test --configuration Release --no-build --logger "trx;LogFileName=test-results.trx"
+      - name: README examples compile
+        if: runner.os == 'Linux'
+        run: dotnet build tests/readme
 
   spec-vectors:
     # Sanity check: regenerating the vendored spec test vectors must produce the

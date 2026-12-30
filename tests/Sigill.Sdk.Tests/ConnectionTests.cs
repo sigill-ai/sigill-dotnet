@@ -103,6 +103,27 @@ public class ConnectionTests
     }
 
     [Fact]
+    public async Task Checking_needs_no_key_and_nothing_else_is_sent_without_one()
+    {
+        var sigill = new Sigill();
+        using var client = SigillClient.ForChecking(sigill, "https://api.sigill.test", null);
+        client.RetryDelay = (_, _) => Task.CompletedTask;
+        Fill(sigill.Script, 404);
+        (await client.LookupAsync("a document"u8.ToArray())).Should().BeNull();
+        Fill(sigill.Script, Json(HttpStatusCode.OK, """{"cades":{"isValid":true}}"""));
+        await client.VerifyCadesAsync("a document"u8.ToArray(), "proof"u8.ToArray());
+        sigill.Calls.Should().HaveCount(2).And.OnlyContain(c => c.Token == null);
+
+        await FluentActions.Awaiting(() => Seal(client)).Should().ThrowAsync<SigillKeyRefusedException>().WithMessage("No key.*");
+        await FluentActions.Awaiting(() => client.GetEvidenceRecordAsync("a document"u8.ToArray())).Should().ThrowAsync<SigillKeyRefusedException>();
+        await FluentActions.Awaiting(() => client.GetAccessTokenAsync()).Should().ThrowAsync<SigillKeyRefusedException>();
+        await FluentActions.Awaiting(() => client.DeliverAgentRunAsync(new AgentRunBundle(null, null, []))).Should().ThrowAsync<SigillKeyRefusedException>();
+        (await client.CheckConnectionAsync()).Problem.Should().StartWith("No key.");
+        sigill.Calls.Should().HaveCount(2);
+        sigill.Asked.Should().BeEmpty();
+    }
+
+    [Fact]
     public void Half_a_key_is_told_at_once_and_not_repeated_in_the_message()
     {
         foreach (var bad in new[] { Key[..^3], Key + "AAAA", "sgk_", Key[..^1] + "!", "sgk_" + new string('A', 64), $"\"{Key}\"", "SIGILL_KEY=" + Key })
